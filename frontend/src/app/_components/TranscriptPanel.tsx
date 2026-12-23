@@ -65,7 +65,7 @@ export function TranscriptPanel({
                     title="Copy Transcript"
                   >
                     <Copy />
-                    <span className='hidden md:inline'>
+                    <span className='inline'>
                       Copy
                     </span>
                   </Button>
@@ -78,7 +78,7 @@ export function TranscriptPanel({
                     title="Language"
                   >
                     <GlobeIcon />
-                    <span className='hidden md:inline'>
+                    <span className='inline'>
                       Language
                     </span>
                   </Button>
