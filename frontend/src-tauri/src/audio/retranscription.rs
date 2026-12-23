@@ -432,6 +432,16 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
+    // Speech was detected but the engine returned no text for any segment (wrong
+    // language, unsuitable model, empty cloud responses). Saving would replace
+    // the existing transcript with nothing, so stop before the delete below.
+    if all_transcripts.is_empty() {
+        warn!("Retranscription produced no text; keeping the existing transcript");
+        return Err(anyhow!(
+            "Retranscription produced no text. The existing transcript was kept."
+        ));
+    }
+
     emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
 
     // Create transcript segments with proper timestamps from VAD
