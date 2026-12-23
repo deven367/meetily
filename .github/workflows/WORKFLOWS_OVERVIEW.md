@@ -13,7 +13,7 @@ This document provides a quick overview of all available CI/CD workflows in this
 - Unsigned build (ad-hoc signing, no Apple Developer Certificate)
 - Builds the `llama-helper` sidecar with Metal support
 - Runs the Rust unit tests in a separate job, in parallel with the build (a test failure fails the run but does not block the DMG)
-- Caches pnpm store, Rust target dir, and FFmpeg binary
+- Caches pnpm store, Rust target dir, FFmpeg binary, and the built `llama-helper` sidecar (rebuilt only when its sources, the lockfile, the workspace manifest or this workflow change; unused cache entries expire after 7 days)
 - Uploads `.dmg` and `.app` bundle as workflow artifacts (30-day retention)
 
 **Triggers:**

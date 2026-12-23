@@ -152,7 +152,17 @@ jobs:
           cd frontend
           pnpm install
 
+      - name: Cache llama-helper sidecar
+        id: llama-helper-cache
+        uses: actions/cache@v4
+        with:
+          path: frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
+          # Everything that shapes the binary: its sources, the lockfile and workspace manifest,
+          # and this file (Rust pin, features, deployment target and cmake flags live here).
+          key: ${{ runner.os }}-llama-helper-${{ hashFiles('llama-helper/**', 'Cargo.lock', 'Cargo.toml', '.github/workflows/build-macos.yml') }}
+
       - name: Build llama-helper sidecar
+        if: steps.llama-helper-cache.outputs.cache-hit != 'true'
         env:
           # Match the app's deployment target (src-tauri/.cargo/config.toml). Without it the
           # helper targets the runner's macOS and cannot start on older systems.
