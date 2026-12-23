@@ -18,7 +18,7 @@ This document provides a quick overview of all available CI/CD workflows in this
 
 **Triggers:**
 - Manual dispatch (`build-type`: debug/release, `upload-artifacts`: yes/no)
-- Push to `main` (release build, no artifact upload): keeps the caches warm, because a run can only restore caches from its own branch or from `main`
+- Push to `main` (release build, no artifact upload; skipped when only Markdown files change): keeps the caches warm, because a run can only restore caches from its own branch or from `main`
 
 **Use When:**
 - You want a DMG to download from the Actions tab

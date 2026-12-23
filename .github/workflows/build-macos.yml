@@ -25,7 +25,8 @@ on:
 
 # Cancel duplicate workflow runs
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The event name keeps a push to main and a manual dispatch on main from cancelling each other.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -54,7 +55,6 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          cache-on-failure: true
 
       - name: Cache FFmpeg binary
         uses: actions/cache@v4
@@ -146,7 +146,6 @@ jobs:
         with:
           workspaces: ". -> target"
           key: macos-latest-aarch64-apple-darwin
-          cache-on-failure: true
 
       - name: Install frontend dependencies
         run: |
