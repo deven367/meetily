@@ -1,6 +1,12 @@
 name: "Build and Test - macOS"
 
 on:
+  # A run can only restore caches saved on its own branch or on the default branch.
+  # Building main after every merge keeps a warm cache that every feature branch can use.
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
     inputs:
       build-type:
@@ -19,7 +25,8 @@ on:
 
 # Cancel duplicate workflow runs
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The event name keeps a push to main and a manual dispatch on main from cancelling each other.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -27,6 +34,49 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Runs beside the build instead of in front of it, so the DMG does not wait for the tests.
+  test:
+    name: Rust unit tests
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1
+        # Pinned for the same reason as in the build job below.
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Cache FFmpeg binary
+        uses: actions/cache@v4
+        with:
+          path: frontend/src-tauri/binaries/ffmpeg-*
+          key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
+
+      - name: Run Rust unit tests
+        working-directory: frontend/src-tauri
+        run: |
+          # The app's build script requires the llama-helper sidecar to exist as a bundled
+          # resource. The unit tests never run it, so an empty file stands in here; the
+          # build job compiles the real one.
+          mkdir -p binaries
+          touch binaries/llama-helper-aarch64-apple-darwin
+          # Compiling runs the build script, which downloads FFmpeg into binaries/.
+          # Tests that encode audio need it on PATH; the macos-26 image ships none.
+          cargo test --lib --no-run
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$PWD/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/bin/ffmpeg"
+          PATH="$RUNNER_TEMP/bin:$PATH" cargo test --lib
+
   build-macos:
     name: Build macOS (Apple Silicon)
     runs-on: macos-latest
@@ -125,16 +175,6 @@ jobs:
         with:
           path: frontend/src-tauri/binaries/ffmpeg-*
           key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
-
-      - name: Run Rust unit tests
-        working-directory: frontend/src-tauri
-        run: |
-          # Compiling runs the build script, which downloads FFmpeg into binaries/.
-          # Tests that encode audio need it on PATH; the macos-26 image ships none.
-          cargo test --lib --no-run
-          mkdir -p "$RUNNER_TEMP/bin"
-          ln -sf "$PWD/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/bin/ffmpeg"
-          PATH="$RUNNER_TEMP/bin:$PATH" cargo test --lib
 
       - name: Build Tauri app (unsigned)
         uses: tauri-apps/tauri-action@v0
