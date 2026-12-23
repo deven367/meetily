@@ -120,15 +120,21 @@ jobs:
           echo "Copied llama-helper to frontend/src-tauri/binaries/"
           ls -la frontend/src-tauri/binaries/
 
-      - name: Run Rust unit tests
-        working-directory: frontend/src-tauri
-        run: cargo test --lib
-
       - name: Cache FFmpeg binary
         uses: actions/cache@v4
         with:
           path: frontend/src-tauri/binaries/ffmpeg-*
           key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
+
+      - name: Run Rust unit tests
+        working-directory: frontend/src-tauri
+        run: |
+          # Compiling runs the build script, which downloads FFmpeg into binaries/.
+          # Tests that encode audio need it on PATH; the macos-26 image ships none.
+          cargo test --lib --no-run
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$PWD/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/bin/ffmpeg"
+          PATH="$RUNNER_TEMP/bin:$PATH" cargo test --lib
 
       - name: Build Tauri app (unsigned)
         uses: tauri-apps/tauri-action@v0
