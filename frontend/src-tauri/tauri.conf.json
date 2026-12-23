@@ -118,6 +118,7 @@
             }
         },
         "macOS": {
+            "minimumSystemVersion": "14.2",
             "entitlements": "entitlements.plist",
             "signingIdentity": "-",
             "hardenedRuntime": true
