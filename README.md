@@ -100,6 +100,7 @@ Whether you're a defense consultant, enterprise executive, legal professional, o
 - **Multi-Platform:** Works on macOS, Windows, and Linux.
 - **Open Source:** Meetily is open source and free to use.
 - **Flexible AI Provider Support:** Choose from Ollama (local), Claude, Groq, OpenRouter, or use your own OpenAI-compatible endpoint.
+- **Cloud Transcription (Opt-in):** Prefer the cloud for some meetings? Transcribe with **OpenAI** (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`) or **OpenRouter** models instead of local models. Local stays the default; no audio leaves your machine unless you switch providers.
 
 ## Installation
 
@@ -141,9 +142,21 @@ Transcribe meetings entirely on your device using **Whisper** or **Parakeet** mo
     <img src="docs/home.png" width="650" style="border-radius: 10px;" alt="Meetily Demo" />
 </p>
 
+### ☁️ Cloud Transcription `Opt-in`
+
+By default, transcription runs fully on your device. If you'd rather use cloud speech models, pick **OpenAI** or **OpenRouter** in the transcript settings:
+
+- **OpenAI:** `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`
+- **OpenRouter:** `openai/whisper-1`, `openai/whisper-large-v3`, `openai/gpt-4o-transcribe`
+
+API keys are stored locally only (with a lock control), work for both live recording (audio is uploaded in chunks) and re-transcribing saved meetings, and requests retry automatically on transient network failures.
+
+> **Note:** When a cloud provider is selected, meeting audio is sent to that provider — this is the only path where audio leaves your computer.
+
+
 ### 📥 Import & Enhance `Beta`
 
-Import existing audio files to generate transcripts, or enhance to re-transcribe any recorded meeting with a different model or language, all processed locally.
+Import existing audio files (MP4, M4A, WAV, MP3, FLAC, OGG, AAC, MKV, WebM, WMA) to generate transcripts, or enhance to re-transcribe any recorded meeting with a different model or language, all processed locally.
 
 > Contributed by [Jeremi Joslin](https://github.com/jeremi), improved by [Vishnu P S](https://github.com/p-s-vishnu) and [Mohammed Safvan](https://github.com/mohammedsafvan)
 
