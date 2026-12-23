@@ -2,7 +2,7 @@
 
 This document provides a quick overview of all available CI/CD workflows in this repository.
 
-**Note:** All workflows use **manual triggers only** (`workflow_dispatch`). There are no automatic triggers from push or pull request events. Builds are **macOS-only** (Apple Silicon, `aarch64-apple-darwin`) and **unsigned** — no code-signing or notarization secrets are required.
+**Note:** Workflows use **manual triggers** (`workflow_dispatch`). The one exception is `build-macos.yml`, which also runs on pushes to `main` so that feature branches can restore its caches. There are no pull request triggers. Builds are **macOS-only** (Apple Silicon, `aarch64-apple-darwin`) and **unsigned** — no code-signing or notarization secrets are required.
 
 ## Workflow Files
 
@@ -12,11 +12,13 @@ This document provides a quick overview of all available CI/CD workflows in this
 **Key Features:**
 - Unsigned build (ad-hoc signing, no Apple Developer Certificate)
 - Builds the `llama-helper` sidecar with Metal support
+- Runs the Rust unit tests in a separate job, in parallel with the build (a test failure fails the run but does not block the DMG)
 - Caches pnpm store, Rust target dir, and FFmpeg binary
 - Uploads `.dmg` and `.app` bundle as workflow artifacts (30-day retention)
 
 **Triggers:**
-- Manual dispatch only (`build-type`: debug/release, `upload-artifacts`: yes/no)
+- Manual dispatch (`build-type`: debug/release, `upload-artifacts`: yes/no)
+- Push to `main` (release build, no artifact upload): keeps the caches warm, because a run can only restore caches from its own branch or from `main`
 
 **Use When:**
 - You want a DMG to download from the Actions tab
