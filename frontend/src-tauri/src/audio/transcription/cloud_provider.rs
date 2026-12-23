@@ -324,8 +324,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            // Attempt 1: accept, then drop immediately -> transport error client-side
-            let (_socket, _) = listener.accept().await.unwrap();
+            // Attempt 1: accept, then drop immediately -> transport error client-side.
+            // A `_socket` binding would keep the connection open until the task ends,
+            // so the first attempt would only fail at the 300 s request timeout.
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
             // Attempt 2: drain headers + Content-Length bytes of body, then answer
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
