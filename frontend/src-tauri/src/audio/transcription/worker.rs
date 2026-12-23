@@ -495,13 +495,17 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                     result.is_partial,
                 )),
                 Err(error) => {
+                    // One cloud request can fail (network blip, rate limit) while the
+                    // recording itself is healthy. "active" makes the UI run its stop
+                    // flow while the backend keeps recording, so report it as a
+                    // per-chunk error: the user gets the toast and recording continues.
                     let _ = app.emit(
                         "transcription-error",
                         &serde_json::json!({
                             "error": error.to_string(),
                             "userMessage": format!("Transcription failed: {}", error),
                             "actionable": false,
-                            "phase": "active"
+                            "phase": "chunk"
                         }),
                     );
                     Err(error)
