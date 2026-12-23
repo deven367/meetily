@@ -1326,7 +1326,7 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
         "messages": [{"role": "user", "content": "Hi"}],
         "max_tokens": 5
     });
-    let client = reqwest::Client::builder()
+    let client = crate::summary::llm_client::llm_http_client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("Failed to create HTTP client: {}", error))?;

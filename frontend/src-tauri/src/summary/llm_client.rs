@@ -23,6 +23,23 @@ async fn await_or_cancel<T>(
     }
 }
 
+/// Builder for HTTP clients that talk to LLM provider endpoints.
+///
+/// Uses rustls (with the OS trust store) instead of the platform's native TLS:
+/// on macOS, SecureTransport cannot handshake TLS 1.3-only servers.
+pub fn llm_http_client_builder() -> reqwest::ClientBuilder {
+    Client::builder().use_rustls_tls()
+}
+
+pub fn llm_http_client() -> Client {
+    // Building fails if the OS trust store cannot be read. Native TLS (the
+    // previous behavior) still beats having no client.
+    llm_http_client_builder().build().unwrap_or_else(|e| {
+        warn!("rustls HTTP client init failed ({e}); falling back to native TLS");
+        Client::new()
+    })
+}
+
 // Generic structure for OpenAI-compatible API chat messages
 #[derive(Debug, Serialize)]
 pub struct ChatMessage {

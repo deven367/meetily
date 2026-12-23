@@ -547,7 +547,7 @@ impl SummaryService {
             }),
         };
 
-        let client = reqwest::Client::new();
+        let client = crate::summary::llm_client::llm_http_client();
         let result = generate_meeting_summary(
             &client,
             &provider,
