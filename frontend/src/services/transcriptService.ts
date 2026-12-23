@@ -19,7 +19,8 @@ export interface TranscriptionErrorPayload {
   error: string;
   userMessage: string;
   actionable: boolean;
-  phase: 'startup' | 'active';
+  // 'chunk': one segment failed (cloud providers); recording continues
+  phase: 'startup' | 'active' | 'chunk';
 }
 
 export interface ModelDownloadCompletePayload {
