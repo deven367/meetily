@@ -17,9 +17,23 @@ export type ProcessingSpeed = 'Slow' | 'Medium' | 'Fast' | 'Very Fast' | 'Ultra 
 export type ModelStatus =
   | 'Available'
   | 'Missing'
-  | { Downloading: number }
+  | { Downloading: { progress: number } }
   | { Error: string }
   | { Corrupted: { file_size: number; expected_min_size: number } };
+
+export type CancelDownloadOutcome = 'cancelled' | 'pending';
+export type ParakeetDownloadEventStatus = 'downloading' | 'completed' | 'cancelled';
+
+export interface ParakeetDownloadProgressEvent {
+  modelName: string;
+  progress: number;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  downloaded_mb?: number;
+  total_mb?: number;
+  speed_mbps?: number;
+  status: ParakeetDownloadEventStatus;
+}
 
 export interface ParakeetEngineState {
   currentModel: string | null;
@@ -151,9 +165,11 @@ export function getRecommendedModel(systemSpecs?: { ram: number; cores: number }
 // Tauri command wrappers for Parakeet backend
 import { invoke } from '@tauri-apps/api/core';
 /**
- * Flatten the backend wire shape of `ModelStatus::Downloading`.
- * Rust serializes the struct variant as `{"Downloading":{"progress":N}}`;
- * the UI type and live progress events use the flat `{ Downloading: N }`.
+ * Normalize the backend wire shape of `ModelStatus::Downloading`.
+ * Rust serializes the struct variant as `{"Downloading":{"progress":N}}`,
+ * which is also the UI type. Coerce malformed payloads (e.g. a flat
+ * `{ Downloading: N }` or missing progress) to that shape so the download
+ * card never renders NaN%.
  */
 function normalizeDownloadingStatus(raw: unknown): ModelStatus {
   if (typeof raw === 'object' && raw !== null && 'Downloading' in raw) {
@@ -161,11 +177,14 @@ function normalizeDownloadingStatus(raw: unknown): ModelStatus {
     if (typeof downloading === 'object' && downloading !== null && 'progress' in downloading) {
       const progress = downloading.progress;
       if (typeof progress === 'number') {
-        return { Downloading: progress };
+        return { Downloading: { progress } };
       }
     }
+    if (typeof downloading === 'number') {
+      return { Downloading: { progress: downloading } };
+    }
     // Malformed Downloading payload: fall back to 0% rather than NaN%
-    return { Downloading: 0 };
+    return { Downloading: { progress: 0 } };
   }
   return raw as ModelStatus;
 }
@@ -178,10 +197,8 @@ export class ParakeetAPI {
 
   static async getAvailableModels(): Promise<ParakeetModelInfo[]> {
     const models = await invoke<ParakeetModelInfo[]>('parakeet_get_available_models');
-    // The Rust `ModelStatus::Downloading { progress }` variant serializes as a
-    // nested object ({"Downloading":{"progress":N}}) while the UI type and the
-    // live progress events use the flat { Downloading: N } shape. Normalize the
-    // wire shape here so the download card renders a percentage instead of NaN% (#742).
+    // Guard the `ModelStatus::Downloading { progress }` wire shape so the
+    // download card renders a percentage instead of NaN% (#742).
     return models.map(m => ({ ...m, status: normalizeDownloadingStatus(m.status) }));
   }
 
@@ -209,8 +226,8 @@ export class ParakeetAPI {
     await invoke('parakeet_download_model', { modelName });
   }
 
-  static async cancelDownload(modelName: string): Promise<void> {
-    await invoke('parakeet_cancel_download', { modelName });
+  static async cancelDownload(modelName: string): Promise<CancelDownloadOutcome> {
+    return await invoke('parakeet_cancel_download', { modelName });
   }
 
   static async deleteCorruptedModel(modelName: string): Promise<string> {

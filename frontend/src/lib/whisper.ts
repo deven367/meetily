@@ -15,9 +15,11 @@ export type ProcessingSpeed = 'Slow' | 'Medium' | 'Fast' | 'Very Fast';
 export type ModelStatus =
   | 'Available'
   | 'Missing'
-  | { Downloading: number }
+  | { Downloading: { progress: number } }
   | { Error: string }
   | { Corrupted: { file_size: number; expected_min_size: number } };
+
+export type CancelDownloadOutcome = 'cancelled' | 'pending';
 
 export interface ModelDownloadProgress {
   modelName: string;
@@ -279,9 +281,11 @@ export function getRecommendedModel(systemSpecs?: { ram: number; cores: number }
 // Tauri command wrappers for whisper-rs backend
 import { invoke } from '@tauri-apps/api/core';
 /**
- * Flatten the backend wire shape of `ModelStatus::Downloading` (see #742).
- * Rust serializes the struct variant as `{"Downloading":{"progress":N}}`;
- * the UI type and live progress events use the flat `{ Downloading: N }`.
+ * Normalize the backend wire shape of `ModelStatus::Downloading` (see #742).
+ * Rust serializes the struct variant as `{"Downloading":{"progress":N}}`,
+ * which is also the UI type. Coerce malformed payloads (e.g. a flat
+ * `{ Downloading: N }` or missing progress) to that shape so the download
+ * card never renders NaN%.
  */
 function normalizeDownloadingStatus(raw: unknown): ModelStatus {
   if (typeof raw === 'object' && raw !== null && 'Downloading' in raw) {
@@ -289,11 +293,14 @@ function normalizeDownloadingStatus(raw: unknown): ModelStatus {
     if (typeof downloading === 'object' && downloading !== null && 'progress' in downloading) {
       const progress = downloading.progress;
       if (typeof progress === 'number') {
-        return { Downloading: progress };
+        return { Downloading: { progress } };
       }
     }
+    if (typeof downloading === 'number') {
+      return { Downloading: { progress: downloading } };
+    }
     // Malformed Downloading payload: fall back to 0% rather than NaN%
-    return { Downloading: 0 };
+    return { Downloading: { progress: 0 } };
   }
   return raw as ModelStatus;
 }
@@ -306,9 +313,7 @@ export class WhisperAPI {
 
   static async getAvailableModels(): Promise<ModelInfo[]> {
     const models = await invoke<ModelInfo[]>('whisper_get_available_models');
-    // Same wire-shape mismatch as #742: Rust serializes
-    // `ModelStatus::Downloading { progress }` as a nested object while the UI
-    // type and live progress events use the flat { Downloading: N } shape.
+    // Same Downloading wire-shape guard as #742.
     return models.map(m => ({ ...m, status: normalizeDownloadingStatus(m.status) }));
   }
 
@@ -336,8 +341,8 @@ export class WhisperAPI {
     await invoke('whisper_download_model', { modelName });
   }
 
-  static async cancelDownload(modelName: string): Promise<void> {
-    await invoke('whisper_cancel_download', { modelName });
+  static async cancelDownload(modelName: string): Promise<CancelDownloadOutcome> {
+    return await invoke<CancelDownloadOutcome>('whisper_cancel_download', { modelName });
   }
 
   static async deleteCorruptedModel(modelName: string): Promise<string> {

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
@@ -7,15 +7,36 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
+import {
+  getProviderCommands,
+  hasDownloadingModel,
+  type ModelWithStatus,
+} from '@/lib/transcription-model-readiness';
 import { toast } from 'sonner';
+
+const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
+const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
+
+const isTranscriptionRuntimeStartError = (error: unknown) =>
+  String(error) === TRANSCRIPTION_RUNTIME_START_ERROR_CODE;
 
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
   isAutoStarting: boolean;
 }
 
+interface TranscriptConfig {
+  provider?: string;
+}
+
 // Readiness of the configured transcription provider
 type ProviderReadyState = 'ready' | 'downloading' | 'missing' | 'no-key';
+
+// Cloud providers need an API key, not a downloaded local model
+const CLOUD_PROVIDER_NAMES: Record<string, string> = {
+  openai: 'OpenAI',
+  openrouter: 'OpenRouter',
+};
 
 /**
  * Custom hook for managing recording start lifecycle.
@@ -35,9 +56,13 @@ export function useRecordingStart(
 ): UseRecordingStartReturn {
   const [isAutoStarting, setIsAutoStarting] = useState(false);
 
+  // Synchronous latch: a rapid double-click re-enters handleRecordingStart
+  // before any state update lands, so an async/state guard can't stop it.
+  const isStartingRef = useRef(false);
+
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive } = useSidebar();
-  const { selectedDevices, transcriptModelConfig } = useConfig();
+  const { selectedDevices } = useConfig();
   const { setStatus } = useRecordingState();
 
   // Generate meeting title with timestamp
@@ -52,54 +77,61 @@ export function useRecordingStart(
     return `Meeting ${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
   }, []);
 
-  // Check if the configured transcription provider is ready
-  const checkProviderReady = useCallback(async (): Promise<ProviderReadyState> => {
-    const provider = transcriptModelConfig?.provider ?? 'parakeet';
-    if (provider === 'openai' || provider === 'openrouter') {
+  const getTranscriptionProvider = useCallback(async (): Promise<string> => {
+    try {
+      const config = await invoke<TranscriptConfig | null>('api_get_transcript_config');
+      return config?.provider || 'parakeet';
+    } catch (error) {
+      console.error('Failed to load transcription provider:', error);
+      return 'parakeet';
+    }
+  }, []);
+
+  // Check the selected transcription provider, not a hardcoded engine.
+  const checkProviderReady = useCallback(async (): Promise<{ provider: string; state: ProviderReadyState }> => {
+    const provider = await getTranscriptionProvider();
+
+    if (provider in CLOUD_PROVIDER_NAMES) {
       // Cloud: an API key in settings is the only requirement
       try {
         const key = await invoke<string>('api_get_transcript_api_key', { provider });
-        return key && key.trim() ? 'ready' : 'no-key';
+        return { provider, state: key && key.trim() ? 'ready' : 'no-key' };
       } catch (error) {
         console.error('Failed to check cloud API key:', error);
-        return 'no-key';
+        return { provider, state: 'no-key' };
       }
     }
-    if (provider === 'localWhisper') {
-      try {
-        const hasModels = await invoke<boolean>('whisper_has_available_models');
-        return hasModels ? 'ready' : 'missing';
-      } catch (error) {
-        console.error('Failed to check Whisper status:', error);
-        return 'missing';
-      }
+
+    const commands = getProviderCommands(provider);
+    if (!commands) {
+      console.error(`Unsupported transcription provider: ${provider}`);
+      return { provider, state: 'missing' };
     }
-    // Parakeet (default)
+
     try {
-      await invoke('parakeet_init');
-      const hasModels = await invoke<boolean>('parakeet_has_available_models');
-      if (hasModels) return 'ready';
-      const models = await invoke<any[]>('parakeet_get_available_models');
-      const isDownloading = models.some(m =>
-        m.status && (
-          typeof m.status === 'object'
-            ? 'Downloading' in m.status
-            : m.status === 'Downloading'
-        )
-      );
-      return isDownloading ? 'downloading' : 'missing';
+      await invoke(commands.initialize);
+      if (await invoke<boolean>(commands.hasAvailableModels)) {
+        return { provider, state: 'ready' };
+      }
     } catch (error) {
-      console.error('Failed to check Parakeet status:', error);
-      return 'missing';
+      console.error('Failed to check transcription model status:', error);
     }
-  }, [transcriptModelConfig?.provider]);
+
+    // Check download status for the selected local transcription provider.
+    try {
+      const models = await invoke<ModelWithStatus[]>(commands.getAvailableModels);
+      return { provider, state: hasDownloadingModel(models) ? 'downloading' : 'missing' };
+    } catch (error) {
+      console.error('Failed to check model download status:', error);
+      return { provider, state: 'missing' }; // Default to not downloading (will show error + modal)
+    }
+  }, [getTranscriptionProvider]);
 
   // Toast + modal for a provider that isn't ready yet. Returns true when ready.
+  // The Rust recording command validates the same provider again before capture.
   const handleProviderBlocked = useCallback(async (source: string): Promise<boolean> => {
-    const state = await checkProviderReady();
+    const { provider, state } = await checkProviderReady();
     if (state === 'ready') return true;
-    const provider = transcriptModelConfig?.provider ?? 'parakeet';
-    const providerName = provider === 'openrouter' ? 'OpenRouter' : provider === 'openai' ? 'OpenAI' : provider === 'localWhisper' ? 'Whisper' : 'Parakeet';
     if (state === 'downloading') {
       toast.info('Model download in progress', {
         description: 'Please wait for the transcription model to finish downloading before recording.',
@@ -107,6 +139,7 @@ export function useRecordingStart(
       });
       Analytics.trackButtonClick('start_recording_blocked_downloading', source);
     } else if (state === 'no-key') {
+      const providerName = CLOUD_PROVIDER_NAMES[provider] ?? provider;
       toast.error(`${providerName} API key not set`, {
         description: `Add your ${providerName} API key in Settings → Transcription before recording.`,
         duration: 5000,
@@ -122,19 +155,24 @@ export function useRecordingStart(
     }
     setStatus(RecordingStatus.IDLE);
     return false;
-  }, [checkProviderReady, transcriptModelConfig?.provider, showModal, setStatus]);
+  }, [checkProviderReady, showModal, setStatus]);
 
   // Handle manual recording start (from button click)
   const handleRecordingStart = useCallback(async () => {
+    if (isStartingRef.current) {
+      console.log('handleRecordingStart ignored - start already in progress');
+      return;
+    }
+    isStartingRef.current = true;
     try {
-      console.log('handleRecordingStart called - checking transcription provider status');
+      console.log('handleRecordingStart called - checking selected transcription model status');
 
-      // Check if the configured transcription provider is ready before starting
+      // Check the selected transcription provider before starting.
       if (!(await handleProviderBlocked('home_page'))) {
         return;
       }
 
-      console.log('Transcription provider ready - setting up meeting title and state');
+      console.log('Selected transcription model ready - setting up meeting title and state');
 
       const randomTitle = generateMeetingTitle();
       setMeetingTitle(randomTitle);
@@ -163,11 +201,34 @@ export function useRecordingStart(
       await showRecordingNotification();
     } catch (error) {
       console.error('Failed to start recording:', error);
-      setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to start recording');
+      const errorMsg = error instanceof Error ? error.message : String(error);
+
+      // A racing second start that lost to a live recording must not clobber
+      // the running recording's state. The winning start is live, so reflect
+      // RECORDING here — leaving STARTING latched would keep the Stop button
+      // disabled forever, since it's gated on isStartingRecording.
+      if (errorMsg.includes('already in progress')) {
+        console.warn('Start rejected because recording is already active - leaving live recording state untouched');
+        setStatus(RecordingStatus.RECORDING);
+        Analytics.trackButtonClick('start_recording_error', 'home_page');
+        return;
+      }
+
+      const isRuntimeError = isTranscriptionRuntimeStartError(error);
+      if (errorMsg.includes('Recording start timed out')) {
+        toast.error('Recording start timed out — please try again');
+      }
+
+      setStatus(RecordingStatus.ERROR, isRuntimeError
+        ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
+        : errorMsg);
       setIsRecording(false); // Reset state on error
       Analytics.trackButtonClick('start_recording_error', 'home_page');
+      if (isRuntimeError) return;
       // Re-throw so RecordingControls can handle device-specific errors
       throw error;
+    } finally {
+      isStartingRef.current = false;
     }
   }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, handleProviderBlocked, selectedDevices, showModal, setStatus]);
 
@@ -181,7 +242,7 @@ export function useRecordingStart(
           setIsAutoStarting(true);
           sessionStorage.removeItem('autoStartRecording'); // Clear the flag
 
-          // Check if the configured transcription provider is ready before starting
+          // Check the selected transcription provider before starting.
           if (!(await handleProviderBlocked('sidebar_auto'))) {
             setIsAutoStarting(false);
             return;
@@ -215,8 +276,19 @@ export function useRecordingStart(
             await showRecordingNotification();
           } catch (error) {
             console.error('Failed to auto-start recording:', error);
-            setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to auto-start recording');
-            alert('Failed to start recording. Check console for details.');
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            if (errorMsg.includes('already in progress')) {
+              // Benign race — another start won and is live; skip ERROR/alert.
+              setStatus(RecordingStatus.RECORDING);
+            } else {
+              const isRuntimeError = isTranscriptionRuntimeStartError(error);
+              setStatus(RecordingStatus.ERROR, isRuntimeError
+                ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
+                : errorMsg);
+              if (!isRuntimeError) {
+                alert(`Failed to start recording.\n\n${errorMsg}`);
+              }
+            }
             Analytics.trackButtonClick('start_recording_error', 'sidebar_auto');
           } finally {
             setIsAutoStarting(false);
@@ -248,10 +320,10 @@ export function useRecordingStart(
         return;
       }
 
-      console.log('Direct start from sidebar - checking transcription provider status');
+      console.log('Direct start from sidebar - checking selected transcription model status');
       setIsAutoStarting(true);
 
-      // Check if the configured transcription provider is ready before starting
+      // Check the selected transcription provider before starting.
       if (!(await handleProviderBlocked('sidebar_direct'))) {
         setIsAutoStarting(false);
         return;
@@ -284,8 +356,19 @@ export function useRecordingStart(
         await showRecordingNotification();
       } catch (error) {
         console.error('Failed to start recording from sidebar:', error);
-        setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to start recording from sidebar');
-        alert('Failed to start recording. Check console for details.');
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        if (errorMsg.includes('already in progress')) {
+          // Benign race — another start won and is live; skip ERROR/alert.
+          setStatus(RecordingStatus.RECORDING);
+        } else {
+          const isRuntimeError = isTranscriptionRuntimeStartError(error);
+          setStatus(RecordingStatus.ERROR, isRuntimeError
+            ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
+            : errorMsg);
+          if (!isRuntimeError) {
+            alert(`Failed to start recording.\n\n${errorMsg}`);
+          }
+        }
         Analytics.trackButtonClick('start_recording_error', 'sidebar_direct');
       } finally {
         setIsAutoStarting(false);
