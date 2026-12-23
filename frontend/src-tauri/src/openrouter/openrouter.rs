@@ -40,7 +40,10 @@ struct OpenRouterResponse {
 
 #[command]
 pub fn get_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
-    let client = Client::new();
+    let client = Client::builder()
+        .use_rustls_tls()
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
     let response = client
         .get("https://openrouter.ai/api/v1/models")
         .send()
