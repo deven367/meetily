@@ -89,24 +89,109 @@ impl CloudTranscriptionProvider {
         }
     }
 
-    /// Model ids currently offered to the user per provider.
-    /// Kept in sync with the frontend model dropdown (TranscriptSettings).
-    pub fn valid_models(provider: &str) -> Vec<&'static str> {
+    /// Whether `model` has the shape of a model id for `provider`. Model lists
+    /// are fetched live, so this cannot be a fixed list; it only rejects a
+    /// stale value saved next to this provider, such as a local model name
+    /// ("small", "large-v3", "parakeet-tdt-0.6b-v3-int8") or the other cloud
+    /// provider's id.
+    pub fn is_valid_model(provider: &str, model: &str) -> bool {
+        let model = model.trim();
         match provider {
-            "openai" => vec!["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"],
-            "openrouter" => vec![
-                "openai/whisper-1",
-                "openai/whisper-large-v3",
-                "openai/gpt-4o-transcribe",
-            ],
-            _ => Vec::new(),
+            "openrouter" => !model.is_empty() && model.contains('/'),
+            "openai" => !model.contains('/') && is_openai_transcription_model(model),
+            _ => false,
         }
     }
 
-    /// Whether `model` is a currently valid model id for `provider`.
-    pub fn is_valid_model(provider: &str, model: &str) -> bool {
-        Self::valid_models(provider).iter().any(|m| *m == model.trim())
+    /// Fetch the transcription models a provider currently offers.
+    /// OpenAI needs an API key; OpenRouter's catalog is public (the key is
+    /// only sent when given). Error strings are user-facing and never contain
+    /// the key or the response body.
+    pub async fn fetch_transcription_models(
+        provider: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let (url, label) = match provider {
+            "openai" => ("https://api.openai.com/v1/models", "OpenAI"),
+            "openrouter" => (
+                "https://openrouter.ai/api/v1/models?output_modalities=transcription",
+                "OpenRouter",
+            ),
+            _ => return Err(format!("Unsupported provider: {}", provider)),
+        };
+        let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+        if provider == "openai" && key.is_none() {
+            return Err("No OpenAI API key configured".to_string());
+        }
+
+        let mut request = crate::summary::llm_client::llm_http_client()
+            .get(url)
+            .timeout(std::time::Duration::from_secs(5));
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach {}: {}", label, e))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(format!(
+                "API key rejected by {} (HTTP {})",
+                label,
+                status.as_u16()
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!("{} returned HTTP {}", label, status.as_u16()));
+        }
+
+        let text = response
+            .text()
+            .await
+            .map_err(|_| format!("Invalid response from {}", label))?;
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| format!("Invalid response from {}", label))?;
+        Ok(transcription_model_ids(provider, &body))
     }
+}
+
+/// Whether an OpenAI model id looks like a speech-to-text model.
+// ponytail: id-based guess because the OpenAI models API exposes no capability
+// field; a transcription model with an unusual name is missed until the
+// heuristic is extended. The diarize models need request parameters this app
+// does not send.
+fn is_openai_transcription_model(id: &str) -> bool {
+    let id = id.to_lowercase();
+    (id.contains("transcribe") || id.starts_with("whisper")) && !id.contains("diarize")
+}
+
+/// Pick the transcription model ids out of a provider's `/models` response.
+/// Missing or wrongly typed fields are skipped; the result is sorted and
+/// deduplicated.
+fn transcription_model_ids(provider: &str, body: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|m| match provider {
+            "openai" => m
+                .get("id")
+                .and_then(|i| i.as_str())
+                .map_or(false, is_openai_transcription_model),
+            "openrouter" => m
+                .pointer("/architecture/output_modalities")
+                .and_then(|o| o.as_array())
+                .map_or(false, |o| o.iter().any(|v| v.as_str() == Some("transcription"))),
+            _ => false,
+        })
+        .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Encode 16 kHz mono f32 samples as a 16-bit PCM WAV file (44-byte header).
@@ -375,5 +460,55 @@ mod tests {
 
         let result = result.expect("transient failure on first attempt must be retried, not propagated");
         assert_eq!(result.text, "retried");
+    }
+
+    #[test]
+    fn test_transcription_model_ids() {
+        let openai = serde_json::json!({"data": [
+            {"id": "gpt-4o"}, {"id": "whisper-1"}, {"id": "gpt-4o-transcribe"},
+            {"id": "gpt-4o-mini-transcribe"}, {"id": "gpt-4o-transcribe-diarize"},
+            {"id": "text-embedding-3-small"}, {"id": "tts-1"}
+        ]});
+        assert_eq!(
+            transcription_model_ids("openai", &openai),
+            vec!["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"]
+        );
+
+        let openrouter = serde_json::json!({"data": [
+            {"id": "openai/whisper-1", "architecture": {"output_modalities": ["transcription"]}},
+            {"id": "openai/gpt-4o", "architecture": {"output_modalities": ["text"]}},
+            {"id": "vendor/no-architecture"}
+        ]});
+        assert_eq!(
+            transcription_model_ids("openrouter", &openrouter),
+            vec!["openai/whisper-1"]
+        );
+
+        assert!(transcription_model_ids("openai", &serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn test_is_valid_model() {
+        for (p, m) in [
+            ("openrouter", "x-ai/grok-stt-2.0"),
+            ("openrouter", "openai/whisper-1"),
+            ("openai", "whisper-1"),
+            ("openai", "gpt-4o-mini-transcribe"),
+        ] {
+            assert!(CloudTranscriptionProvider::is_valid_model(p, m), "{p} {m}");
+        }
+        for p in ["openai", "openrouter"] {
+            for m in ["small", "large-v3", "parakeet-tdt-0.6b-v3-int8", ""] {
+                assert!(!CloudTranscriptionProvider::is_valid_model(p, m), "{p} {m}");
+            }
+        }
+        for (p, m) in [
+            ("openai", "openai/whisper-1"),
+            ("openrouter", "gpt-4o-transcribe"),
+            ("openai", "gpt-4o"),
+            ("parakeet", "whisper-1"),
+        ] {
+            assert!(!CloudTranscriptionProvider::is_valid_model(p, m), "{p} {m}");
+        }
     }
 }

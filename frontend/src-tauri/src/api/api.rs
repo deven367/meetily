@@ -750,6 +750,43 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
     }
 }
 
+/// Models a cloud transcription provider currently offers. Uses `api_key` when
+/// non-empty, otherwise the key saved for that provider.
+#[tauri::command]
+pub async fn api_get_cloud_transcription_models<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    provider: String,
+    api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    let key = match api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(key) => Some(key),
+        None => SettingsRepository::get_transcript_api_key(&state.db_manager.pool(), &provider)
+            .await
+            .ok()
+            .flatten()
+            .filter(|k| !k.trim().is_empty()),
+    };
+    let result = crate::audio::transcription::CloudTranscriptionProvider::fetch_transcription_models(
+        &provider,
+        key.as_deref(),
+    )
+    .await;
+    match &result {
+        Ok(models) => log_info!(
+            "Fetched {} cloud transcription models for provider '{}'",
+            models.len(),
+            &provider
+        ),
+        Err(e) => log_warn!(
+            "Failed to fetch cloud transcription models for provider '{}': {}",
+            &provider,
+            e
+        ),
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn api_delete_api_key<R: Runtime>(
     _app: AppHandle<R>,

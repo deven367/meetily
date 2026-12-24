@@ -8,6 +8,7 @@ import { Label } from './ui/label';
 import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
+import { STATIC_CLOUD_MODELS, fetchCloudTranscriptionModels } from '../hooks/useTranscriptionModels';
 
 
 export interface TranscriptModelProps {
@@ -29,6 +30,11 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
     const [isSaving, setIsSaving] = useState<boolean>(false);
+    // Provider the key field's content belongs to: a key must only be sent to its own provider's host.
+    const [keyProvider, setKeyProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+    const [fetchedModels, setFetchedModels] = useState<{ provider: string; ids: string[] }>({ provider: '', ids: [] });
+    const [modelsLoading, setModelsLoading] = useState<boolean>(false);
+    const [modelsError, setModelsError] = useState<string | null>(null);
 
     // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
     useEffect(() => {
@@ -62,16 +68,57 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             console.error('Error fetching API key:', err);
             setApiKey(null);
         }
+        setKeyProvider(provider as TranscriptModelProps['provider']);
     };
+
+    // Auto-load the cloud model list: on provider change, once the stored key has
+    // loaded, and shortly after the key field stops changing.
+    useEffect(() => {
+        setModelsError(null);
+        if ((uiProvider !== 'openai' && uiProvider !== 'openrouter') || keyProvider !== uiProvider) {
+            setModelsLoading(false);
+            return;
+        }
+        const key = apiKey?.trim() || null;
+        if (uiProvider === 'openai' && !key) {
+            setModelsLoading(false);
+            return;
+        }
+        let cancelled = false;
+        const timer = setTimeout(async () => {
+            setModelsLoading(true);
+            try {
+                const ids = await fetchCloudTranscriptionModels(uiProvider, key);
+                if (!cancelled) setFetchedModels({ provider: uiProvider, ids });
+            } catch (err) {
+                if (!cancelled) {
+                    setFetchedModels({ provider: '', ids: [] });
+                    setModelsError(err instanceof Error ? err.message : String(err));
+                }
+            } finally {
+                if (!cancelled) setModelsLoading(false);
+            }
+        }, 600);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [uiProvider, apiKey, keyProvider]);
+
     const modelOptions = {
         localWhisper: [], // Model selection handled by ModelManager component
         parakeet: [], // Model selection handled by ParakeetModelManager component
         deepgram: ['nova-2-phonecall'],
         elevenLabs: ['eleven_multilingual_v2'],
         groq: ['llama-3.3-70b-versatile'],
-        openai: ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'whisper-1'],
-        openrouter: ['openai/whisper-1', 'openai/whisper-large-v3', 'openai/gpt-4o-transcribe'],
+        ...STATIC_CLOUD_MODELS,
     };
+    // Fetched list when available, else the static one; the configured model always stays selectable.
+    const fetchedIds = fetchedModels.provider === uiProvider ? fetchedModels.ids : [];
+    let shownModels: string[] = fetchedIds.length > 0 ? fetchedIds : modelOptions[uiProvider];
+    if (transcriptModelConfig.provider === uiProvider && transcriptModelConfig.model && !shownModels.includes(transcriptModelConfig.model)) {
+        shownModels = [...shownModels, transcriptModelConfig.model];
+    }
     const requiresApiKey = ['deepgram', 'elevenLabs', 'groq', 'openai', 'openrouter'].includes(uiProvider);
 
     // Persist the currently shown selection (provider + model + API key) to the backend.
@@ -194,7 +241,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                         <SelectValue placeholder="Select model" />
                                     </SelectTrigger>
                                     <SelectContent>
-                                        {modelOptions[uiProvider].map((model) => (
+                                        {shownModels.map((model) => (
                                             <SelectItem key={model} value={model}>{model}</SelectItem>
                                         ))}
                                     </SelectContent>
@@ -202,6 +249,11 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             )}
 
                         </div>
+                        {(uiProvider === 'openai' || uiProvider === 'openrouter') && (modelsLoading || modelsError) && (
+                            <p className="text-xs text-gray-500 mt-2 mx-1">
+                                {modelsLoading ? 'Loading models…' : `Could not load models: ${modelsError}. Showing the default list.`}
+                            </p>
+                        )}
                         {(uiProvider === 'openai' || uiProvider === 'openrouter') && (
                             <p className="text-xs text-gray-500 mt-2 mx-1">
                                 Cloud transcription uploads audio in chunks over your connection while recording; results depend on network latency.
@@ -241,7 +293,10 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                     className={`pr-24 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 ${isApiKeyLocked ? 'bg-gray-100 cursor-not-allowed' : ''
                                         }`}
                                     value={apiKey || ''}
-                                    onChange={(e) => setApiKey(e.target.value)}
+                                    onChange={(e) => {
+                                        setApiKey(e.target.value);
+                                        setKeyProvider(uiProvider);
+                                    }}
                                     disabled={isApiKeyLocked}
                                     onClick={handleInputClick}
                                     placeholder="Enter your API key"
