@@ -29,6 +29,18 @@ export function resolveOnboardingSummaryModelStatus({
   };
 }
 
+export function shouldDownloadSummaryModel({
+  skipped,
+  ready,
+  model,
+}: {
+  skipped: boolean;
+  ready: boolean;
+  model: string;
+}): boolean {
+  return !skipped && !ready && Boolean(model);
+}
+
 export function getSummaryModelSizeMb(model: string): number {
   return SUMMARY_MODEL_SIZES_MB[model] ?? 0;
 }

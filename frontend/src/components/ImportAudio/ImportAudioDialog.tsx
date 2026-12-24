@@ -95,7 +95,14 @@ export function ImportAudioDialog({
   } = useTranscriptionModels(transcriptModelConfig);
 
   const handleImportComplete = useCallback((result: ImportResult) => {
-    toast.success(`Import complete! ${result.segments_count} segments created.`);
+    if (result.segments_count === 0) {
+      toast.warning('Import complete, but no speech was detected', {
+        id: 'import-warning',
+        description: 'Try a different transcription model or language, then retranscribe the meeting.',
+      });
+    } else {
+      toast.success(`Import complete! ${result.segments_count} segments created.`);
+    }
 
     // Refresh meetings list then navigate to the imported meeting
     refetchMeetings();

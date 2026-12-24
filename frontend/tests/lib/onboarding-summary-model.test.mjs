@@ -39,6 +39,7 @@ const {
   getSummaryModelSizeLabel,
   getSummaryModelSizeMb,
   resolveOnboardingSummaryModelStatus,
+  shouldDownloadSummaryModel,
 } = loadTsModule(modulePath);
 
 assert.equal(
@@ -92,3 +93,12 @@ assert.equal(getSummaryModelSizeLabel('unknown:model'), '');
 assert.equal(getDownloadTotalMb(0, 'qwen3.5:4b'), 2614);
 assert.equal(getDownloadTotalMb(undefined, 'qwen3.5:2b'), 1221);
 assert.equal(getDownloadTotalMb(512, 'qwen3.5:4b'), 512);
+
+assert.equal(shouldDownloadSummaryModel({ skipped: false, ready: false, model: 'qwen3.5:4b' }), true);
+assert.equal(
+  shouldDownloadSummaryModel({ skipped: true, ready: false, model: 'qwen3.5:4b' }),
+  false,
+  'skipping the summary model must prevent any download'
+);
+assert.equal(shouldDownloadSummaryModel({ skipped: false, ready: true, model: 'qwen3.5:4b' }), false);
+assert.equal(shouldDownloadSummaryModel({ skipped: false, ready: false, model: '' }), false);

@@ -30,6 +30,11 @@ export interface ImportError {
   error: string;
 }
 
+export interface ImportWarning {
+  warning: string;
+  details?: string | null;
+}
+
 export type ImportStatus = 'idle' | 'validating' | 'processing' | 'complete' | 'error';
 
 export interface UseImportAudioOptions {
@@ -147,6 +152,25 @@ export function useImportAudio({
         return;
       }
       unlisteners.push(unlistenError);
+
+      // Non-fatal warnings (e.g. no speech detected)
+      const unlistenWarning = await listen<ImportWarning>(
+        'import-warning',
+        (event) => {
+          if (isCancelledRef.current) return;
+          // Same id as the dialog's no-speech toast, so the user sees one, not two
+          toast.warning(event.payload.warning, {
+            id: 'import-warning',
+            description: event.payload.details ?? undefined,
+          });
+        }
+      );
+      if (cleanedUpRef.current) {
+        unlistenWarning();
+        unlisteners.forEach(u => u());
+        return;
+      }
+      unlisteners.push(unlistenWarning);
     };
 
     setupListeners();
