@@ -7,9 +7,11 @@ afterAll(() => { for (const [path, exports] of originals) mock.module(path, () =
 
 
 let outcome = 'stopped';
+let backendRecording = false;
 let globalStopping = false;
 let releaseStop: (() => void) | undefined;
 const invoke = mock(async (command: string) => {
+  if (command === 'is_recording') return backendRecording;
   if (command !== 'stop_recording') return true;
   if (outcome === 'pending') {
     await new Promise<void>(resolve => { releaseStop = resolve; });
@@ -55,9 +57,14 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
   });
 }
 
-test('owner completion waits for the native stop and preserves errors', async () => {
-  for (const result of ['pending', 'failure']) {
-    outcome = result;
+test('owner completion waits for the native stop and recovers safely on errors', async () => {
+  for (const scenario of [
+    { result: 'pending', stillRecording: false },
+    { result: 'failure', stillRecording: true },
+    { result: 'failure', stillRecording: false },
+  ]) {
+    outcome = scenario.result;
+    backendRecording = scenario.stillRecording;
     releaseStop = undefined;
     const postprocess = mock(() => {});
     await act(async () => {
@@ -66,12 +73,18 @@ test('owner completion waits for the native stop and preserves errors', async ()
         isRecordingDisabled={false} isParentProcessing={false} />);
     });
     await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
-    if (result === 'pending') {
+    if (scenario.result === 'pending') {
       expect(postprocess).not.toHaveBeenCalled();
       expect(releaseStop).toBeDefined();
       await act(async () => releaseStop!());
       expect(postprocess).toHaveBeenCalledWith(true);
-    } else expect(postprocess).toHaveBeenCalledWith(false);
+    } else if (scenario.stillRecording) {
+      // Backend is still recording: keep UI active so Stop can be retried.
+      expect(postprocess).not.toHaveBeenCalled();
+    } else {
+      // Backend already stopped: save the meeting row so audio stays reachable.
+      expect(postprocess).toHaveBeenCalledWith(true);
+    }
     await act(async () => renderer!.unmount());
     renderer = undefined;
   }

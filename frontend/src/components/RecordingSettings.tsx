@@ -103,7 +103,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     // app mount), so a newly-chosen mic isn't honored until the next launch —
     // start keeps sending the stale launch-time device.
     setSelectedDevices(devices);
-    await savePreferences(newPreferences);
+    const micDevice = devices.micDevice ? cachedDeviceLabel(devices.micDevice) : 'Default';
+    const systemDevice = devices.systemDevice ? cachedDeviceLabel(devices.systemDevice) : 'Default';
+    await savePreferences(newPreferences, `Microphone: ${micDevice}, System Audio: ${systemDevice}`);
 
     // Track default device preference changes
     // Note: Individual device selection analytics are tracked in DeviceSelection component
@@ -150,7 +152,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (prefs: RecordingPreferences, description?: string) => {
     setSaving(true);
     try {
       await invoke('set_recording_preferences', { preferences: prefs });
@@ -159,15 +161,10 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);
 
-      // Show success toast with device details (also used for folder changes)
-      const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
-      const systemDevice = prefs.preferred_system_device ? cachedDeviceLabel(prefs.preferred_system_device) : 'Default';
-      toast.success("Recording settings saved", {
-        description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
-      });
+      toast.success("Recording settings saved", { description });
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
-      toast.error("Failed to save device preferences", {
+      toast.error("Failed to save recording preferences", {
         description: error instanceof Error ? error.message : String(error)
       });
     } finally {

@@ -149,6 +149,7 @@ fn summary_code_from_whatlang(lang: Lang) -> Option<&'static str> {
         Lang::Nob => Some("no"),
         Lang::Ron => Some("ro"),
         Lang::Ukr => Some("uk"),
+        Lang::Urd => Some("ur"),
         _ => None,
     }
 }
@@ -203,6 +204,15 @@ mod tests {
         let texts = strings(&["ok", "12345", "..."]);
 
         assert_eq!(detect_summary_language(&texts).language, None);
+    }
+
+    #[test]
+    fn transcript_summary_language_detects_urdu() {
+        let texts = strings(&[
+            "ٹیم نے پروڈکٹ کے روڈ میپ، ریلیز کے خطرات، اور اگلے مرحلے کے انجینئرنگ منصوبے پر تفصیلی گفتگو کی۔",
+        ]);
+
+        assert_eq!(detect_summary_language(&texts).language, Some("ur".to_string()));
     }
 
     #[test]

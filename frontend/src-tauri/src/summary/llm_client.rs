@@ -6,7 +6,31 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use log::{info, warn};
 
-const REQUEST_TIMEOUT_DURATION: Duration = Duration::from_secs(300);
+/// Fails fast on dead hosts; generation itself gets the much longer request timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT_ENV: &str = "MEETILY_SUMMARY_TIMEOUT_SECS";
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 900;
+const MIN_REQUEST_TIMEOUT_SECS: u64 = 30;
+const MAX_REQUEST_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+/// Unset or unparsable values use the default; numbers are clamped to the bounds.
+fn parse_request_timeout(value: Option<&str>) -> Duration {
+    let secs = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_REQUEST_TIMEOUT_SECS, |secs| {
+            secs.clamp(MIN_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS)
+        });
+    Duration::from_secs(secs)
+}
+
+fn send_error_message(what: &str, error: reqwest::Error, timeout: Duration) -> String {
+    // A connect timeout also reports `is_timeout`, but it is an unreachable host.
+    if error.is_timeout() && !error.is_connect() {
+        format!("LLM {what} timed out after {} seconds", timeout.as_secs())
+    } else {
+        format!("Failed to send {what} to LLM: {error}")
+    }
+}
 
 async fn await_or_cancel<T>(
     operation: impl Future<Output = T>,
@@ -28,7 +52,9 @@ async fn await_or_cancel<T>(
 /// Uses rustls (with the OS trust store) instead of the platform's native TLS:
 /// on macOS, SecureTransport cannot handshake TLS 1.3-only servers.
 pub fn llm_http_client_builder() -> reqwest::ClientBuilder {
-    Client::builder().use_rustls_tls()
+    Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(CONNECT_TIMEOUT)
 }
 
 pub fn llm_http_client() -> Client {
@@ -411,44 +437,18 @@ pub(crate) async fn generate_summary(
     info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
 
     // Send request with timeout and cancellation support
+    let request_timeout = parse_request_timeout(std::env::var(REQUEST_TIMEOUT_ENV).ok().as_deref());
     let request_future = client
         .post(api_url.clone())
         .headers(headers.clone())
         .json(&request_body)
-        .timeout(REQUEST_TIMEOUT_DURATION)
+        .timeout(request_timeout)
         .send();
 
     // Use tokio::select to race between cancellation and request completion
-    let response = if let Some(token) = cancellation_token {
-        tokio::select! {
-            result = request_future => {
-                result.map_err(|e| {
-                    if e.is_timeout() {
-                        format!(
-                            "LLM request timed out after {} seconds",
-                            REQUEST_TIMEOUT_DURATION.as_secs()
-                        )
-                    } else {
-                        format!("Failed to send request to LLM: {}", e)
-                    }
-                })?
-            }
-            _ = token.cancelled() => {
-                return Err("Summary generation was cancelled".to_string());
-            }
-        }
-    } else {
-        request_future.await.map_err(|e| {
-            if e.is_timeout() {
-                format!(
-                    "LLM request timed out after {} seconds",
-                    REQUEST_TIMEOUT_DURATION.as_secs()
-                )
-            } else {
-                format!("Failed to send request to LLM: {}", e)
-            }
-        })?
-    };
+    let response = await_or_cancel(request_future, cancellation_token)
+        .await?
+        .map_err(|e| send_error_message("request", e, request_timeout))?;
 
     let response = if response.status().is_success() {
         response
@@ -475,20 +475,11 @@ pub(crate) async fn generate_summary(
             .post(api_url)
             .headers(headers)
             .json(&retry_body)
-            .timeout(REQUEST_TIMEOUT_DURATION)
+            .timeout(request_timeout)
             .send();
         await_or_cancel(retry_future, cancellation_token)
             .await?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    format!(
-                        "LLM retry request timed out after {} seconds",
-                        REQUEST_TIMEOUT_DURATION.as_secs()
-                    )
-                } else {
-                    format!("Failed to send retry request to LLM: {}", e)
-                }
-            })?
+            .map_err(|e| send_error_message("retry request", e, request_timeout))?
     };
 
     if !response.status().is_success() {
@@ -973,6 +964,21 @@ mod tests {
                 reasoning_stripped: false,
             }
         );
+    }
+
+    #[test]
+    fn request_timeout_defaults_parses_and_clamps() {
+        for (value, secs) in [
+            (None, 900),
+            (Some(""), 900),
+            (Some("abc"), 900),
+            (Some("-5"), 900),
+            (Some(" 1800 "), 1800),
+            (Some("0"), 30),
+            (Some("999999999"), 86_400),
+        ] {
+            assert_eq!(parse_request_timeout(value).as_secs(), secs, "{value:?}");
+        }
     }
 
     #[test]

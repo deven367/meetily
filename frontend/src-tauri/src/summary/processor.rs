@@ -197,6 +197,7 @@ pub(crate) fn language_name_from_code(code: &str) -> Option<&'static str> {
         "no" => Some("Norwegian"),
         "ro" => Some("Romanian"),
         "uk" => Some("Ukrainian"),
+        "ur" => Some("Urdu"),
         _ => None,
     }
 }
@@ -655,6 +656,12 @@ mod tests {
             chunks.iter().any(|c| c.contains("LOST_MARKER")),
             "range lost by fixed-step advance: {chunks:?}"
         );
+    }
+
+    #[test]
+    fn language_name_from_code_maps_urdu() {
+        assert_eq!(language_name_from_code("ur"), Some("Urdu"));
+        assert_eq!(language_name_from_code("ur-PK"), Some("Urdu"));
     }
 
     /// Chunks must tile the original text: each chunk starts at or before the

@@ -931,7 +931,12 @@ async fn stop_recording_for_session<R: Runtime>(
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
             #[cfg(not(target_os = "linux"))]
-            return Err(format!("Failed to stop audio streams: {}", e));
+            {
+                // The manager has already been taken out of RECORDING_MANAGER, so leaving
+                // IS_RECORDING true would trap subsequent Stop/Start attempts forever.
+                IS_RECORDING.store(false, Ordering::SeqCst);
+                return Err(format!("Failed to stop audio streams: {}", e));
+            }
             #[cfg(target_os = "linux")]
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
