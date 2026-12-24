@@ -1361,19 +1361,33 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("Failed to create HTTP client: {}", error))?;
-    let mut request = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&test_request);
+    let api_key = api_key.filter(|key| !key.trim().is_empty());
+    let send = |body: &serde_json::Value| {
+        let mut request = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .json(body);
+        if let Some(key) = &api_key {
+            request = request.header("Authorization", format!("Bearer {}", key));
+        }
+        request.send()
+    };
 
-    if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
-        request = request.header("Authorization", format!("Bearer {}", key));
-    }
-
-    match request.send().await {
+    match send(&test_request).await {
         Ok(response) => {
-            let status = response.status();
-            let response_text = response.text().await.unwrap_or_default();
+            let mut status = response.status();
+            let mut response_text = response.text().await.unwrap_or_default();
+            if crate::summary::llm_client::rejects_max_tokens(status, &response_text) {
+                if let Some(retry_request) =
+                    crate::summary::llm_client::with_max_completion_tokens(&test_request)
+                {
+                    log_info!("Custom OpenAI endpoint rejected max_tokens; retrying with max_completion_tokens");
+                    if let Ok(retry) = send(&retry_request).await {
+                        status = retry.status();
+                        response_text = retry.text().await.unwrap_or_default();
+                    }
+                }
+            }
             log_info!(
                 "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
                 endpoint_origin,
