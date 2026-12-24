@@ -361,6 +361,7 @@ fn resolve_system_or_default(requested_id: Option<&str>) -> Option<Arc<super::Au
     choose_system(requested_id, default_output_device).map(Arc::new)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn choose_system(
     requested_id: Option<&str>,
     default_device: impl FnOnce() -> Result<super::AudioDevice>,
