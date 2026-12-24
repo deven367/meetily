@@ -787,6 +787,19 @@ pub async fn api_get_cloud_transcription_models<R: Runtime>(
     result
 }
 
+/// Store a provider's API key without changing the active summary provider or model.
+#[tauri::command]
+pub async fn api_save_api_key<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    provider: String,
+    api_key: String,
+) -> Result<(), String> {
+    SettingsRepository::save_api_key(state.db_manager.pool(), &provider, &api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn api_delete_api_key<R: Runtime>(
     _app: AppHandle<R>,

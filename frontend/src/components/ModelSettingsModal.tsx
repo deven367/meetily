@@ -645,6 +645,18 @@ export function ModelSettingsModal({
       }
     }
 
+    // A key entered here must still reach the backend, which reads keys from the database;
+    // only the active provider and model stay local.
+    if (localOnly && modelConfig.provider !== 'custom-openai' && typeof apiKey === 'string' && apiKey.trim()) {
+      try {
+        await invoke('api_save_api_key', { provider: modelConfig.provider, apiKey: apiKey.trim() });
+      } catch (err) {
+        console.error('Failed to save API key:', err);
+        toast.error('Failed to save API key');
+        return;
+      }
+    }
+
     const updatedConfig = {
       ...modelConfig,
       apiKey: typeof apiKey === 'string' ? apiKey.trim() || null : null,
