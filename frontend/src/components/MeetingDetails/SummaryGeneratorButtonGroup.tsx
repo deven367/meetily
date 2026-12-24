@@ -156,6 +156,7 @@ export function SummaryGeneratorButtonGroup({
             setModelConfig={setModelConfig}
             skipInitialFetch={true}
             layout="dialog"
+            localOnly
           />
         </DialogContent>
       </Dialog>
