@@ -30,7 +30,7 @@ test('import-warning shows a warning toast and is unlistened on unmount', async 
   await act(async () => {
     onWarning!({ payload: { warning: 'No speech detected in audio file', details: 'Try another model' } });
   });
-  expect(warning).toHaveBeenCalledWith('No speech detected in audio file', { description: 'Try another model' });
+  expect(warning).toHaveBeenCalledWith('No speech detected in audio file', { id: 'import-warning', description: 'Try another model' });
   await act(async () => { view!.unmount(); });
   expect(handlers.has('import-warning')).toBe(false);
 });

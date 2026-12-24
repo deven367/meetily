@@ -158,7 +158,9 @@ export function useImportAudio({
         'import-warning',
         (event) => {
           if (isCancelledRef.current) return;
+          // Same id as the dialog's no-speech toast, so the user sees one, not two
           toast.warning(event.payload.warning, {
+            id: 'import-warning',
             description: event.payload.details ?? undefined,
           });
         }
