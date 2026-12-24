@@ -163,6 +163,9 @@ fn register_device_change_listeners(
     Some(DeviceChangeListenerGuard { data_ptr })
 }
 
+/// How long `stop_monitoring` waits for the monitor task before aborting it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Audio device monitor that detects disconnects and reconnects
 pub struct AudioDeviceMonitor {
     monitor_handle: Option<JoinHandle<()>>,
@@ -269,8 +272,13 @@ impl AudioDeviceMonitor {
         info!("Stopping device monitor");
         self.stop_signal.notify_one();
 
-        if let Some(handle) = self.monitor_handle.take() {
-            let _ = handle.await;
+        // The loop only sees the stop signal between polls; if device
+        // enumeration is stalled, give up on it instead of hanging the caller.
+        if let Some(mut handle) = self.monitor_handle.take() {
+            if tokio::time::timeout(STOP_TIMEOUT, &mut handle).await.is_err() {
+                warn!("Device monitor did not stop within {:?}; aborting it", STOP_TIMEOUT);
+                handle.abort();
+            }
         }
 
         info!("Device monitor stopped");
@@ -459,6 +467,23 @@ mod tests {
         );
         assert!(!builtin.is_bluetooth);
         assert_eq!(builtin.disconnect_threshold(), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_monitoring_aborts_a_task_that_never_finishes() {
+        let (mut monitor, _receiver) = AudioDeviceMonitor::new();
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let abort_handle = stuck.abort_handle();
+        monitor.monitor_handle = Some(stuck);
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(STOP_TIMEOUT * 3, monitor.stop_monitoring())
+            .await
+            .expect("stop_monitoring must not hang");
+        assert!(started.elapsed() >= STOP_TIMEOUT);
+        tokio::task::yield_now().await;
+        assert!(abort_handle.is_finished());
+        assert!(monitor.monitor_handle.is_none());
     }
 
     #[tokio::test]
