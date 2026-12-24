@@ -440,7 +440,7 @@ mod tests {
         let received_clone = received.clone();
         let stop_clone = stop.clone();
         let handle = std::thread::spawn(move || {
-            capture.run(|samples| {
+            let _ = capture.run(|samples| {
                 received_clone.fetch_add(samples.len(), std::sync::atomic::Ordering::Relaxed);
                 if received_clone.load(std::sync::atomic::Ordering::Relaxed) > 48000 * 2 {
                     stop_clone.store(true, std::sync::atomic::Ordering::Release);

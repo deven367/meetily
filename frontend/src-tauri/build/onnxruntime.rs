@@ -62,8 +62,8 @@ pub fn ensure_onnxruntime_runtime() {
 
     match verify_staged_runtime(&destination) {
         Ok(()) => {
-            println!(
-                "cargo:warning=Using verified bundled ONNX Runtime from {}",
+            eprintln!(
+                "Using verified bundled ONNX Runtime from {}",
                 destination.display()
             );
             return;
@@ -149,8 +149,8 @@ pub fn ensure_onnxruntime_runtime() {
     verify_staged_runtime(&destination).unwrap_or_else(|error| {
         panic!("Bundled ONNX Runtime verification failed after staging: {error}")
     });
-    println!(
-        "cargo:warning=Bundled verified ONNX Runtime at {}",
+    eprintln!(
+        "Bundled verified ONNX Runtime at {}",
         destination.display()
     );
 }

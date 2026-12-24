@@ -298,6 +298,7 @@ pub async fn load_recording_preferences<R: Runtime>(
     };
 
     // Try to get the preferences from store
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] // `p` is mutated only on macOS
     let mut prefs = if let Some(value) = store.get("preferences") {
         match serde_json::from_value::<RecordingPreferences>(value.clone()) {
             Ok(mut p) => {
