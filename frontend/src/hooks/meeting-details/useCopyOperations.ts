@@ -4,7 +4,6 @@ import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummary
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
-import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
 
 interface UseCopyOperationsProps {
@@ -133,7 +132,8 @@ export function useCopyOperations({
       });
       if (!path) return; // cancelled
 
-      await writeTextFile(path, built.text);
+      // The fs plugin is not registered natively; this command writes the file
+      await invokeTauri('save_transcript', { filePath: path, content: built.text });
       toast.success("Transcript saved");
     } catch (error) {
       console.error('❌ Failed to save transcript:', error);

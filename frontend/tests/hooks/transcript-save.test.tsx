@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-const paths = ['@tauri-apps/api/core', '@tauri-apps/plugin-fs', '../../src/lib/analytics', 'sonner'];
+const paths = ['@tauri-apps/api/core', '../../src/lib/analytics', 'sonner'];
 const originals = await Promise.all(paths.map(async path => [path, { ...await import(path) }] as const));
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
 
@@ -10,13 +10,13 @@ const invoke = mock(async (command: string, _args?: Record<string, unknown>): Pr
     return { transcripts: [{ text: 'Hello team', timestamp: '10:00', audio_start_time: 65 }], total_count: 1, has_more: false };
   }
   if (command === 'plugin:dialog|save') return pickedPath;
+  if (command === 'save_transcript') return writeTextFile(_args!.filePath as string, _args!.content as string);
   throw new Error(`Unexpected command: ${command}`);
 });
 const writeTextFile = mock(async (_path: string, _text: string) => {});
 const toastSuccess = mock(() => {});
 const toastError = mock(() => {});
 mock.module('@tauri-apps/api/core', () => ({ invoke }));
-mock.module('@tauri-apps/plugin-fs', () => ({ writeTextFile }));
 mock.module('../../src/lib/analytics', () => ({ default: { trackCopy: async () => {} } }));
 mock.module('sonner', () => ({ toast: { success: toastSuccess, error: toastError } }));
 const { useCopyOperations } = await import('../../src/hooks/meeting-details/useCopyOperations');
