@@ -170,6 +170,58 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
     }
 }
 
+/// (provider, model, key) a cloud engine is built from; None when the saved
+/// settings are not a usable cloud configuration (local provider or no key).
+/// An empty or invalid model resolves to the provider's default model.
+pub(super) fn cloud_engine_settings(
+    provider: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Option<(String, String, String)> {
+    if !matches!(provider, "openai" | "openrouter") {
+        return None;
+    }
+    let api_key = api_key.filter(|k| !k.trim().is_empty())?;
+    let model = if model.trim().is_empty() || !CloudTranscriptionProvider::is_valid_model(provider, model)
+    {
+        CloudTranscriptionProvider::default_model(provider)
+    } else {
+        model.to_string()
+    };
+    Some((provider.to_string(), model, api_key.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cloud_engine_settings;
+
+    #[test]
+    fn cloud_engine_settings_resolves_usable_cloud_configs_only() {
+        let base = cloud_engine_settings("openai", "whisper-1", Some("sk-a"));
+        assert_eq!(
+            base,
+            Some(("openai".to_string(), "whisper-1".to_string(), "sk-a".to_string()))
+        );
+        assert_ne!(base, cloud_engine_settings("openai", "whisper-1", Some("sk-b")));
+
+        assert_eq!(cloud_engine_settings("parakeet", "x", Some("k")), None);
+        assert_eq!(cloud_engine_settings("localWhisper", "small", Some("k")), None);
+        assert_eq!(cloud_engine_settings("openai", "whisper-1", None), None);
+        assert_eq!(cloud_engine_settings("openai", "whisper-1", Some("")), None);
+        assert_eq!(cloud_engine_settings("openai", "whisper-1", Some("  \t")), None);
+
+        let default_model = |s: Option<(String, String, String)>| s.map(|(_, m, _)| m);
+        assert_eq!(
+            default_model(cloud_engine_settings("openai", "", Some("k"))),
+            Some("gpt-4o-transcribe".to_string())
+        );
+        assert_eq!(
+            default_model(cloud_engine_settings("openrouter", "not-a-model", Some("k"))),
+            Some("openai/whisper-1".to_string())
+        );
+    }
+}
+
 /// Get or initialize the appropriate transcription engine based on provider configuration
 pub async fn get_or_init_transcription_engine<R: Runtime>(
     app: &AppHandle<R>,
@@ -248,29 +300,23 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                 provider_label, config.model
             );
 
-            let api_key = config.api_key.clone().unwrap_or_default();
-            if api_key.trim().is_empty() {
-                return Err(format!(
-                    "No {} API key configured. Open Settings → Transcription and add your {} API key.",
-                    provider_label, provider_label
-                ));
+            let (cloud_provider, model, api_key) =
+                cloud_engine_settings(&config.provider, &config.model, config.api_key.as_deref())
+                    .ok_or_else(|| {
+                        format!(
+                            "No {} API key configured. Open Settings → Transcription and add your {} API key.",
+                            provider_label, provider_label
+                        )
+                    })?;
+
+            if !config.model.trim().is_empty() && model != config.model {
+                warn!(
+                    "Model '{}' is not valid for {}; using default",
+                    config.model, provider_label
+                );
             }
 
-            let model = if config.model.trim().is_empty()
-                || !CloudTranscriptionProvider::is_valid_model(&config.provider, &config.model)
-            {
-                if !config.model.trim().is_empty() {
-                    warn!(
-                        "Model '{}' is not valid for {}; using default",
-                        config.model, provider_label
-                    );
-                }
-                CloudTranscriptionProvider::default_model(&config.provider)
-            } else {
-                config.model.clone()
-            };
-
-            let provider = CloudTranscriptionProvider::new(&config.provider, api_key, model);
+            let provider = CloudTranscriptionProvider::new(&cloud_provider, api_key, model);
             Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
         "localWhisper" | _ => {
