@@ -68,12 +68,12 @@ jobs:
           # The app's build script requires the llama-helper sidecar to exist as a bundled
           # resource. The unit tests never run it, so an empty file stands in here; the
           # build job compiles the real one.
-          mkdir -p binaries
+          mkdir -p binaries "$RUNNER_TEMP/bin"
           touch binaries/llama-helper-aarch64-apple-darwin
-          # Compiling runs the build script, which downloads FFmpeg into binaries/.
-          # Tests that encode audio need it on PATH; the macos-26 image ships none.
-          cargo test --lib --no-run
-          mkdir -p "$RUNNER_TEMP/bin"
+          # Tests that encode audio need FFmpeg on PATH; the macos-26 image ships none.
+          # The build script puts it into binaries/ while compiling, so the link can be
+          # made up front and a single cargo invocation builds and runs the tests. Building
+          # first with --no-run made the second invocation recompile the crate (30-60 s).
           ln -sf "$PWD/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/bin/ffmpeg"
           PATH="$RUNNER_TEMP/bin:$PATH" cargo test --lib
 
@@ -132,7 +132,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          # A literal path: the post-job step evaluates this again, and '**/pnpm-lock.yaml'
+          # then walks target/ and node_modules/ (10 s or more).
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
@@ -191,6 +193,9 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The system WebView is the only browser the app runs in, so the age of the
+          # caniuse data does not matter. This drops the "caniuse-lite is outdated" notices.
+          BROWSERSLIST_IGNORE_OLD_DATA: "1"
         with:
           projectPath: frontend
           args: --target aarch64-apple-darwin ${{ steps.build-profile.outputs.args }}
