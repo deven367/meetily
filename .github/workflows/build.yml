@@ -36,99 +36,111 @@ on:
         type: boolean
         default: false
 
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+  BROWSERSLIST_IGNORE_OLD_DATA: "1"
+  NEXT_TELEMETRY_DISABLED: "1"
+  TARGET: ${{ inputs.target }}
+  PROFILE: ${{ inputs.is-debug-build && 'debug' || 'release' }}
+
 jobs:
   build:
-    permissions:
-      contents: write
+    # Inherit read access for CI and write access only for the release caller.
     runs-on: ${{ inputs.platform }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.repository }}
+          repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
 
-      - name: Get version from tauri.conf.json.
-        id: get-version
-        shell: bash
+      - name: Identify build inputs
+        id: inputs
         run: |
-          VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
-          echo "Application version from tauri.conf.json: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          version=$(plutil -extract version raw frontend/src-tauri/tauri.conf.json)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "BUNDLE=target/$TARGET/$PROFILE/bundle" >> "$GITHUB_ENV"
+          # Include tracked names and blob IDs, even for renames and new config files.
+          # Exclude the native crate and frontend unit tests, which do not affect Next's static export.
+          digest=$(git ls-files --stage -- frontend ':!frontend/src-tauri' ':!frontend/tests' ':!frontend/tsconfig.test.json' | shasum -a 256 | cut -d' ' -f1)
+          echo "frontend=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Determine build profile
-        id: build-profile
-        shell: bash
-        run: |
-          if [[ "${{ inputs.is-debug-build }}" == "true" ]]; then
-            echo "profile=debug" >> "$GITHUB_OUTPUT"
-            echo "Build profile: debug"
-          else
-            echo "profile=release" >> "$GITHUB_OUTPUT"
-            echo "Build profile: release"
-          fi
-
-      - name: Setup pnpm
-        # Stay on v5: v6 ignores `version` and installs pnpm 11 (pnpm/action-setup#225).
-        uses: pnpm/action-setup@v5
-        with:
-          version: 10
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: '20'
-
-      - name: Get pnpm store directory
-        shell: bash
-        run: |
-          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
-
-      - name: Setup pnpm cache
+      - name: Cache static export
+        id: export
         uses: actions/cache@v6
         with:
-          path: ${{ env.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          path: frontend/out
+          # No fallback. A stale export would silently ship the wrong UI.
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-pnpm9-out-v1-${{ steps.inputs.outputs.frontend }}
 
-      - name: install Rust 1.99.1
-        # Pinned: Rust 1.100's cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and ort-sys 2.0.0-rc.10 assume the old depth. Unpin after upgrading them.
+      - name: Setup pnpm
+        if: steps.export.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@v5
+        with:
+          version: 9.15.9
+
+      - name: Setup Node and pnpm store cache
+        if: steps.export.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Cache Next.js compiler data
+        if: steps.export.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: frontend/.next/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('frontend/pnpm-lock.yaml') }}-${{ steps.inputs.outputs.frontend }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-node22-next-${{ hashFiles('frontend/pnpm-lock.yaml') }}-
+
+      - name: Install frontend dependencies and build static export
+        if: steps.export.outputs.cache-hit != 'true'
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install Rust 1.99.1
+        # Cargo 1.100 moved OUT_DIR one level deeper. tauri-build 2.6.1 and
+        # ort-sys 2.0.0-rc.10 still walk up exactly three levels to stage files.
         uses: dtolnay/rust-toolchain@1.99.1
         with:
-          # Only aarch64-apple-darwin for Apple Silicon (no Intel support)
-          targets: aarch64-apple-darwin
+          targets: ${{ inputs.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          key: ${{ inputs.platform }}-${{ inputs.target }}
+          key: ${{ inputs.platform }}-${{ inputs.target }}-${{ env.PROFILE }}
 
-      - name: Install frontend dependencies
-        run: |
-          cd frontend
-          pnpm install
+      - name: Cache llama-helper sidecar
+        id: llama-helper-cache
+        uses: actions/cache@v6
+        with:
+          path: frontend/src-tauri/binaries/llama-helper-${{ inputs.target }}
+          # Keep the build parameters in sync with the step below.
+          key: ${{ inputs.target }}-llama-helper-rust1.99.1-release-metal-14.2-noopenssl-v1-${{ hashFiles('llama-helper/**', 'Cargo.lock', 'Cargo.toml') }}
 
       - name: Build llama-helper sidecar
+        if: steps.llama-helper-cache.outputs.cache-hit != 'true'
         env:
-          # Match the app's deployment target (src-tauri/.cargo/config.toml). Without it the
-          # helper targets the runner's macOS and cannot start on older systems.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/llama-target
           MACOSX_DEPLOYMENT_TARGET: "14.2"
           CMAKE_OSX_DEPLOYMENT_TARGET: "14.2"
+          # The bundled cpp-httplib is incompatible with OpenSSL 4.
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "TRUE"
         run: |
-          echo "Building llama-helper sidecar with Metal support..."
-          # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4; the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper --features metal
-
-          # Copy binary to binaries directory
+          cargo build --locked --release -p llama-helper --features metal
           mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-${{ inputs.target }}
-
-          echo "Copied llama-helper to frontend/src-tauri/binaries/"
-          ls -la frontend/src-tauri/binaries/
+          cp "$CARGO_TARGET_DIR/release/llama-helper" "frontend/src-tauri/binaries/llama-helper-$TARGET"
 
       - name: Cache FFmpeg binary
         uses: actions/cache@v6
@@ -136,24 +148,93 @@ jobs:
           path: frontend/src-tauri/binaries/ffmpeg-*
           key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
 
-      - name: Build with Tauri (unsigned)
-        id: tauri-build
+      - name: Cache Tauri CLI archive
+        uses: actions/cache@v6
+        with:
+          key: cargo-tauri-2.11.1-${{ inputs.target }}
+          path: ${{ runner.temp }}/cargo-tauri.zip
+
+      - name: Prepare standalone Tauri CLI and prebuilt UI
+        working-directory: frontend
+        run: |
+          test -s out/index.html
+          # Match the npm CLI and fail visibly if a lockfile update needs a new archive digest.
+          grep -Fq "'@tauri-apps/cli@2.11.1':" pnpm-lock.yaml
+          archive="$RUNNER_TEMP/cargo-tauri.zip"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry 3 -o "$archive" https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.11.1/cargo-tauri-aarch64-apple-darwin.zip
+          fi
+          echo "05bcd0ed31f293895963864068d8d2c0f964d98aa959de344d24b644bdce9e12  $archive" | shasum -a 256 -c -
+          unzip -q "$archive" cargo-tauri -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo '{"build":{"beforeBuildCommand":""}}' > "$RUNNER_TEMP/prebuilt.json"
+
+      - name: Build Tauri app (unsigned)
+        if: ${{ !inputs.release-id && !inputs.build-args }}
+        working-directory: frontend
+        run: |
+          args=()
+          cargo_args=()
+          if [[ "$PROFILE" == debug ]]; then
+            args+=(--debug)
+          elif [[ "${{ inputs.upload-artifacts }}" != true ]]; then
+            # Non-upload cache-warming/CI builds skip LLVM passes on the desktop crate
+            # (~3.7x faster Rust compile) while keeping all release deps cached at -O3.
+            cargo_args=(-- --config 'profile.release.package.meetily.opt-level=0')
+          fi
+          cargo tauri build --target "$TARGET" --bundles app \
+            --config "$RUNNER_TEMP/prebuilt.json" "${args[@]}" "${cargo_args[@]}"
+
+      # Preserve tauri-action's release uploads, archive format and custom arguments.
+      - name: Build with Tauri and upload release assets
+        if: inputs.release-id || inputs.build-args
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: frontend
-          tagName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
-          releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
+          tauriScript: cargo tauri
+          tagName: ${{ inputs.release-id && format('v{0}', steps.inputs.outputs.version) || '' }}
+          releaseName: ${{ inputs.release-id && format('v{0}', steps.inputs.outputs.version) || '' }}
           releaseId: ${{ inputs.release-id }}
-          args: ${{ inputs.build-args }}
+          args: ${{ inputs.build-args || format('--target {0}', inputs.target) }} --config "${{ runner.temp }}/prebuilt.json"
+
+      - name: Create download DMG
+        if: ${{ inputs.upload-artifacts && !inputs.release-id && !inputs.build-args }}
+        run: .github/scripts/package-macos.sh "$BUNDLE" "$VERSION"
+
+      - name: Verify build artifacts
+        run: |
+          app="$BUNDLE/macos/meetily.app"
+          for bin in meetily llama-helper ffmpeg; do
+            test -x "$app/Contents/MacOS/$bin"
+          done
+          test -d "$app/Contents/Resources/templates"
+          codesign --verify --deep --strict "$app"
+          if [[ "${{ inputs.upload-artifacts || inputs.release-id != '' }}" == true ]]; then
+            test -s "$BUNDLE/dmg/meetily_${VERSION}_aarch64.dmg"
+          fi
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.asset-prefix }}-${{ inputs.target }}
+          name: ${{ inputs.asset-prefix }}-macos-aarch64-${{ env.PROFILE }}-${{ steps.inputs.outputs.version }}
           path: |
-            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/dmg/*.dmg
-            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/macos/*.app
+            ${{ env.BUNDLE }}/dmg/meetily_${{ steps.inputs.outputs.version }}_aarch64.dmg
+            ${{ env.BUNDLE }}/macos/meetily.app
+          if-no-files-found: error
           retention-days: 30
+
+      - name: Generate build summary
+        run: |
+          {
+            echo "## macOS $VERSION ($PROFILE, Apple Silicon)"
+            echo "Verified meetily.app with FFmpeg, llama-helper and templates."
+            if [[ -d "$BUNDLE/dmg" ]]; then
+              find "$BUNDLE/dmg" -name '*.dmg' -print
+            else
+              echo "Skipped the installer because uploads are disabled."
+            fi
+            echo "Ad-hoc signed only. Allow first launch in System Settings → Privacy & Security → Open Anyway."
+          } >> "$GITHUB_STEP_SUMMARY"

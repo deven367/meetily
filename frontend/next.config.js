@@ -7,6 +7,8 @@ const resolveFromTiptapPm = (pkg) =>
 const nextConfig = {
   reactStrictMode: false, // Disabled for BlockNote compatibility
   output: 'export',
+  // Tauri embeds the static export. There is no Node server to trace for deployment.
+  outputFileTracing: false,
   images: {
     unoptimized: true,
   },
