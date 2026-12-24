@@ -226,8 +226,9 @@ fn build_combine_summary_user_prompt(combined_text: &str) -> String {
         "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
-/// User prompt for the final report. When the meeting's start time is known it
-/// is prepended in a delimited block so the model can fill in the date.
+/// User prompt for the final report. `meeting_start` is when the meeting was saved
+/// (the end of a recording, or the import time of an imported file), so the prompt
+/// lets the transcript overrule it.
 fn build_final_report_user_prompt(
     content: &str,
     custom_prompt: &str,
@@ -237,7 +238,7 @@ fn build_final_report_user_prompt(
     let mut prompt = String::new();
     if let Some(start) = meeting_start {
         prompt.push_str(&format!(
-            "<meeting_metadata>\nDate and time (local): {start}\nTitle: {}\n</meeting_metadata>\nUse <meeting_metadata> for the meeting date and time; do not invent other metadata.\n\n",
+            "<meeting_metadata>\nSaved on (local time): {start}\nTitle: {}\n</meeting_metadata>\nUse <meeting_metadata> for the meeting date unless the transcript states a different one; do not invent other metadata.\n\n",
             meeting_title.trim()
         ));
     }
@@ -776,7 +777,7 @@ mod tests {
 
         let with_date =
             build_final_report_user_prompt("hello world", "ctx", " Standup ", Some("2026-03-05 14:30"));
-        assert!(with_date.starts_with("<meeting_metadata>\nDate and time (local): 2026-03-05 14:30\nTitle: Standup\n</meeting_metadata>"));
+        assert!(with_date.starts_with("<meeting_metadata>\nSaved on (local time): 2026-03-05 14:30\nTitle: Standup\n</meeting_metadata>"));
         assert!(with_date.contains("do not invent other metadata"));
         assert!(with_date.contains("<transcript_chunks>\nhello world\n</transcript_chunks>\n"));
         assert!(with_date.ends_with("<user_context>\nctx\n</user_context>"));
