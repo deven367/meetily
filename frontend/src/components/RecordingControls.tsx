@@ -13,6 +13,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import Analytics from '@/lib/analytics';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
+import { toast } from 'sonner';
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -186,7 +187,13 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         }
       }
       setIsProcessing(false);
-      onRecordingStop(false);
+      // Still recording: leave the UI as it is so Stop can be retried. Otherwise capture
+      // has ended, so save the meeting row to keep the audio reachable.
+      const stillRecording = await invoke<boolean>('is_recording').catch(() => true);
+      toast.error(stillRecording ? 'Could not stop recording' : 'Recording stopped with an error', {
+        description: error instanceof Error ? error.message : String(error),
+      });
+      if (!stillRecording) onRecordingStop(true);
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
