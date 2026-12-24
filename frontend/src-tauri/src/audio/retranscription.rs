@@ -2,7 +2,7 @@
 
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
-use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, write_transcripts_json};
+use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, unwritten_files_warning, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
@@ -490,8 +490,10 @@ async fn run_retranscription<R: Runtime>(
     // Write updated transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, &meeting_id, "saving", 90, "Writing transcript files...");
 
+    let mut unwritten: Vec<&str> = Vec::new();
     if let Err(e) = write_transcripts_json(&folder_path, &segments) {
         warn!("Failed to write transcripts.json: {}", e);
+        unwritten.push("transcripts.json");
     }
 
     // Find audio filename for metadata
@@ -508,6 +510,14 @@ async fn run_retranscription<R: Runtime>(
         &audio_filename,
     ) {
         warn!("Failed to update metadata.json: {}", e);
+        unwritten.push("metadata.json");
+    }
+
+    if let Some((warning, details)) = unwritten_files_warning(&unwritten) {
+        let _ = app.emit(
+            "retranscription-warning",
+            serde_json::json!({ "meeting_id": meeting_id, "warning": warning, "details": details }),
+        );
     }
 
     emit_progress(&app, &meeting_id, "complete", 100, "Retranscription complete");

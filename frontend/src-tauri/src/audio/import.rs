@@ -18,7 +18,7 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
-use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, write_transcripts_json};
+use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, unwritten_files_warning, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
 use super::retranscription::is_cloud_provider;
@@ -670,8 +670,10 @@ async fn run_import<R: Runtime>(
     // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
 
+    let mut unwritten: Vec<&str> = Vec::new();
     if let Err(e) = write_transcripts_json(&meeting_folder, &segments) {
         warn!("Failed to write transcripts.json: {}", e);
+        unwritten.push("transcripts.json");
     }
 
     if let Err(e) = write_import_metadata(
@@ -683,6 +685,11 @@ async fn run_import<R: Runtime>(
         "import",
     ) {
         warn!("Failed to write metadata.json: {}", e);
+        unwritten.push("metadata.json");
+    }
+
+    if let Some((warning, details)) = unwritten_files_warning(&unwritten) {
+        let _ = app.emit("import-warning", ImportWarning { warning, details: Some(details) });
     }
 
     emit_progress(&app, "complete", 100, "Import complete");
