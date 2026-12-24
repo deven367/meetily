@@ -295,13 +295,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           });
           setIsProcessing(false);
 
-          if (event.payload.phase === 'active') {
-            console.log('Calling onRecordingStop(false) due to active transcription error');
-            onRecordingStop(false);
-          }
-
-          // For actionable errors (like model loading failures), the main page will handle showing the model selector
-          // For regular errors, they are handled by useModalState global listener which shows a toast
+          // Do not run the no-save stop flow here: the backend keeps recording and saves the
+          // audio when the user presses Stop, so a transcription error must not abandon it.
+          // Actionable errors (like model loading failures) are handled by useModalState
+          // (model selector); regular errors show a toast there.
         });
 
         // Pause/Resume events are now handled by RecordingStateContext

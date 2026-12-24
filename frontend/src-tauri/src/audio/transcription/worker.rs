@@ -2,6 +2,7 @@
 //
 // Parallel transcription worker pool and chunk processing logic.
 
+use super::cloud_provider::CloudTranscriptionProvider;
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 // Sequence counter for transcript updates
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -214,7 +215,7 @@ pub fn start_transcription_task<R: Runtime>(
                 error!("Failed to initialize transcription engine");
                 let _ = app.emit("transcription-error", serde_json::json!({
                     "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
+                    "userMessage": "Transcription unavailable: unable to initialize speech recognition. The recording continues and will be saved; please check your model settings.",
                     "actionable": true,
                     "phase": "active"
                 }));
@@ -230,7 +231,7 @@ pub fn start_transcription_task<R: Runtime>(
         let mut worker_handles = Vec::new();
 
         for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
+            let mut engine_clone = match &transcription_engine {
                 TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
                 TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
                 TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
@@ -243,6 +244,10 @@ pub fn start_transcription_task<R: Runtime>(
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
                 let mut last_summary = Instant::now();
+                // Cloud settings the current engine was built from. None until the
+                // first chunk, which therefore rebuilds the engine once from the same
+                // saved settings.
+                let mut engine_built_from: Option<(String, String, String)> = None;
 
                 while let Some(chunk) = {
                     let mut receiver = work_receiver_clone.lock().await;
@@ -258,6 +263,23 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
+
+                    // Pick up a cloud key/model/provider fixed in Settings mid-recording.
+                    if matches!(engine_clone, TranscriptionEngine::Provider(_)) {
+                        if let Some(settings) = read_cloud_engine_settings(&app_clone).await {
+                            if engine_built_from.as_ref() != Some(&settings) {
+                                let (provider, model, api_key) = &settings;
+                                info!(
+                                    "Applying saved cloud transcription settings provider={} model={}",
+                                    provider, model
+                                );
+                                engine_clone = TranscriptionEngine::Provider(Arc::new(
+                                    CloudTranscriptionProvider::new(provider, api_key.clone(), model.clone()),
+                                ));
+                                engine_built_from = Some(settings);
+                            }
+                        }
+                    }
 
                     if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
@@ -423,6 +445,23 @@ pub fn start_transcription_task<R: Runtime>(
     })
 }
 
+/// Saved cloud (provider, model, key), read straight from the settings repository
+/// so no per-call logging happens. None for a local provider, an empty key, or any
+/// lookup failure; the caller then keeps its current engine.
+async fn read_cloud_engine_settings<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Option<(String, String, String)> {
+    use crate::database::repositories::setting::SettingsRepository;
+
+    let app_state = app.try_state::<crate::state::AppState>()?;
+    let pool = app_state.db_manager.pool();
+    let saved = SettingsRepository::get_transcript_config(pool).await.ok()??;
+    let api_key = SettingsRepository::get_transcript_api_key(pool, &saved.provider)
+        .await
+        .ok()?;
+    super::engine::cloud_engine_settings(&saved.provider, &saved.model, api_key.as_deref())
+}
+
 /// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
 /// Returns: (text, confidence Option, is_partial)
 async fn transcribe_chunk_with_provider<R: Runtime>(
@@ -495,15 +534,14 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                     result.is_partial,
                 )),
                 Err(error) => {
-                    // One cloud request can fail (network blip, rate limit) while the
-                    // recording itself is healthy. "active" makes the UI run its stop
-                    // flow while the backend keeps recording, so report it as a
-                    // per-chunk error: the user gets the toast and recording continues.
+                    // One cloud request can fail (network blip, rate limit, rejected
+                    // key) while the recording itself is healthy: report it as a
+                    // per-chunk error so the user gets a toast and recording continues.
                     let _ = app.emit(
                         "transcription-error",
                         &serde_json::json!({
                             "error": error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", error),
+                            "userMessage": format!("Transcription failed: {}. The recording continues and will be saved; you can retranscribe it afterwards.", error),
                             "actionable": false,
                             "phase": "chunk"
                         }),
