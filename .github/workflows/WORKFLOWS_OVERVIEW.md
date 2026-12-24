@@ -7,14 +7,15 @@ This document provides a quick overview of all available CI/CD workflows in this
 ## Workflow Files
 
 ### 1. **build-macos.yml** - macOS Standalone Builds
-**Purpose:** Build a DMG for Apple Silicon (M1/M2/M3 and up)
+**Purpose:** Validate the Apple Silicon app and optionally package it for download
 
 **Key Features:**
 - Unsigned build (ad-hoc signing, no Apple Developer Certificate)
 - Builds the `llama-helper` sidecar with Metal support
-- Runs the Rust unit tests in a separate job, in parallel with the build (a test failure fails the run but does not block the DMG)
-- Caches pnpm store, Rust target dir, FFmpeg binary, and the built `llama-helper` sidecar (rebuilt only when its sources, the lockfile, the workspace manifest or this workflow change; unused cache entries expire after 7 days)
-- Uploads `.dmg` and `.app` bundle as workflow artifacts (30-day retention)
+- Runs Rust tests on macOS and Bun frontend tests on Ubuntu alongside the build. Both count toward the workflow result.
+- Verifies the signed app, both sidecars and templates on every build.
+- When uploads are enabled, creates a compressed ULFO disk image containing the app and an Applications shortcut. The download uses the default Finder layout. Both the DMG and app are retained for 30 days.
+- Pushes and dispatches with uploads disabled stop at the app bundle, skipping DMG creation and the release archive.
 
 **Triggers:**
 - Manual dispatch (`build-type`: debug/release, `upload-artifacts`: yes/no)
@@ -34,9 +35,12 @@ This document provides a quick overview of all available CI/CD workflows in this
 
 **Key Features:**
 - Reusable workflow (`workflow_call`), not directly triggered
-- Builds `llama-helper` + Tauri app (unsigned)
-- Uploads artifacts directly to a GitHub Release when `release-id` is passed
-- Used by `release.yml`
+- Both `build-macos.yml` and `release.yml` use this workflow. CI runs the standalone Tauri CLI. Releases retain the Tauri action for installer creation and direct draft uploads.
+- An exact cache hit for `frontend/out` skips Node, pnpm, installation and Next on the macOS runner. The key includes tracked paths and Git blob IDs under `frontend/` except `src-tauri/`, `tests/`, and `tsconfig.test.json`. Bump the export key version when changing external build inputs.
+- On a miss, Node 22 and pnpm 9.15.9 use the frozen lockfile. The pnpm store and Next compiler cache can be reused across source edits. Only the compiler cache accepts earlier source revisions.
+- The cached CLI archive is SHA-256 checked. When updating the locked Tauri CLI, update the archive version and checksum together in `build.yml`.
+- Rust 1.99.1 retains the build output layout expected by the locked Tauri and ONNX build scripts. The build and test jobs cache Rust dependencies separately. Workspace `Cargo.toml` compiles `meetily` (`rlib`-only) at `opt-level = "z"` for downloadable DMGs/releases (while keeping dependencies at `-O3` and build scripts/proc-macros at `-O0`), `test` builds with `debug = 0`, and non-upload CI pushes override `meetily` to `opt-level = 0` (~3.6× faster Rust compile on the same `-O3` dependency cache).
+- FFmpeg and the Metal helper have binary caches. Only helper sources, workspace manifest, lockfile and the explicit build parameters in the helper key invalidate its cache. The helper compiles in runner temporary storage to keep CMake output out of the app cache.
 
 ---
 
@@ -108,10 +112,10 @@ This document provides a quick overview of all available CI/CD workflows in this
 
 ```
 build.yml (reusable)
-    |-- release.yml (calls build.yml)
-
-Standalone (don't use build.yml):
+    |-- release.yml
     |-- build-macos.yml
+
+Standalone
     |-- pr-main-check.yml (validation only)
 ```
 

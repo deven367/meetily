@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust 1.99.1
-        # Pinned for the same reason as in the build job below.
+        # See build.yml for the Cargo OUT_DIR compatibility constraint.
         uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-apple-darwin
@@ -55,6 +55,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+          key: test-debug0
 
       - name: Cache FFmpeg binary
         uses: actions/cache@v6
@@ -75,174 +76,39 @@ jobs:
           # made up front and a single cargo invocation builds and runs the tests. Building
           # first with --no-run made the second invocation recompile the crate (30-60 s).
           ln -sf "$PWD/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/bin/ffmpeg"
-          PATH="$RUNNER_TEMP/bin:$PATH" cargo test --lib
+          PATH="$RUNNER_TEMP/bin:$PATH" cargo test --locked --lib
+
+  frontend-check:
+    name: Frontend unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          bun test tests
 
   build-macos:
     name: Build macOS (Apple Silicon)
-    runs-on: macos-latest
     permissions:
-      contents: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Get version from tauri.conf.json
-        id: get-version
-        shell: bash
-        run: |
-          VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
-          echo "Application version: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Determine build profile
-        id: build-profile
-        shell: bash
-        run: |
-          if [[ "${{ github.event.inputs.build-type }}" == "debug" ]]; then
-            echo "profile=debug" >> "$GITHUB_OUTPUT"
-            echo "args=--debug" >> "$GITHUB_OUTPUT"
-            echo "Build profile: debug"
-          else
-            echo "profile=release" >> "$GITHUB_OUTPUT"
-            echo "args=" >> "$GITHUB_OUTPUT"
-            echo "Build profile: release"
-          fi
-
-      - name: Setup pnpm
-        # Stay on v5: v6 ignores `version` and installs pnpm 11 (pnpm/action-setup#225).
-        uses: pnpm/action-setup@v5
-        with:
-          version: 10
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          # 22 ships with the runner image; any version that does not is downloaded on every run.
-          node-version: '22'
-
-      - name: Get pnpm store directory
-        shell: bash
-        run: |
-          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
-
-      - name: Setup pnpm cache
-        uses: actions/cache@v6
-        with:
-          path: ${{ env.STORE_PATH }}
-          # A literal path: the post-job step evaluates this again, and '**/pnpm-lock.yaml'
-          # then walks target/ and node_modules/ (10 s or more).
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
-
-      - name: Install Rust 1.99.1
-        # Pinned: Rust 1.100's cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and ort-sys 2.0.0-rc.10 assume the old depth. Unpin after upgrading them.
-        uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-          key: macos-latest-aarch64-apple-darwin
-
-      - name: Install frontend dependencies
-        run: |
-          cd frontend
-          pnpm install
-
-      - name: Cache llama-helper sidecar
-        id: llama-helper-cache
-        uses: actions/cache@v6
-        with:
-          path: frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
-          # Everything that shapes the binary: its sources, the lockfile and workspace manifest,
-          # and this file (Rust pin, features, deployment target and cmake flags live here).
-          key: ${{ runner.os }}-llama-helper-${{ hashFiles('llama-helper/**', 'Cargo.lock', 'Cargo.toml', '.github/workflows/build-macos.yml') }}
-
-      - name: Build llama-helper sidecar
-        if: steps.llama-helper-cache.outputs.cache-hit != 'true'
-        env:
-          # Match the app's deployment target (src-tauri/.cargo/config.toml). Without it the
-          # helper targets the runner's macOS and cannot start on older systems.
-          MACOSX_DEPLOYMENT_TARGET: "14.2"
-          CMAKE_OSX_DEPLOYMENT_TARGET: "14.2"
-        run: |
-          echo "Building llama-helper sidecar with Metal support..."
-          # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4; the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper --features metal
-
-          # Copy binary to binaries directory
-          mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
-
-          echo "Copied llama-helper to frontend/src-tauri/binaries/"
-          ls -la frontend/src-tauri/binaries/
-
-      - name: Cache FFmpeg binary
-        uses: actions/cache@v6
-        with:
-          path: frontend/src-tauri/binaries/ffmpeg-*
-          key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
-
-      - name: Build Tauri app (unsigned)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # The system WebView is the only browser the app runs in, so the age of the
-          # caniuse data does not matter. This drops the "caniuse-lite is outdated" notices.
-          BROWSERSLIST_IGNORE_OLD_DATA: "1"
-        with:
-          projectPath: frontend
-          args: --target aarch64-apple-darwin ${{ steps.build-profile.outputs.args }}
-
-      - name: Verify build artifacts
-        run: |
-          echo "Build artifacts:"
-          find target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle -type f
-
-      - name: Upload artifacts
-        if: ${{ github.event.inputs.upload-artifacts == 'true' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: meetily-macos-aarch64-${{ steps.build-profile.outputs.profile }}-${{ steps.get-version.outputs.version }}
-          path: |
-            target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle/dmg/*.dmg
-            target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle/macos/*.app
-          retention-days: 30
-
-      - name: Generate build summary
-        run: |
-          echo "## 🍎 macOS Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| **Version** | ${{ steps.get-version.outputs.version }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Build Profile** | ${{ steps.build-profile.outputs.profile }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Target** | aarch64-apple-darwin (Apple Silicon) |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Signed** | ❌ No (unsigned / ad-hoc) |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 📦 Build Artifacts" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| File Type | Count |" >> $GITHUB_STEP_SUMMARY
-          echo "|-----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| DMG Installers | $(find target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle/dmg -name "*.dmg" 2>/dev/null | wc -l) |" >> $GITHUB_STEP_SUMMARY
-          echo "| APP Bundles | $(find target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle/macos -name "*.app" -type d 2>/dev/null | wc -l) |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "<details>" >> $GITHUB_STEP_SUMMARY
-          echo "<summary>📋 File List</summary>" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          find target/aarch64-apple-darwin/${{ steps.build-profile.outputs.profile }}/bundle -type f \( -name "*.dmg" -o -name "*.tar.gz" -o -name "*.sig" \) 2>/dev/null >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "</details>" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "⚠️ This build is unsigned (no Apple Developer certificate configured)." >> $GITHUB_STEP_SUMMARY
-          echo "On first launch macOS blocks the app. Allow it in System Settings → Privacy & Security → Open Anyway." >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: macos-latest
+      target: aarch64-apple-darwin
+      ref: ${{ github.sha }}
+      is-debug-build: ${{ inputs.build-type == 'debug' }}
+      upload-artifacts: ${{ inputs.upload-artifacts == true }}

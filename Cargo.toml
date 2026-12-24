@@ -16,3 +16,15 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.32.0", features = ["full"] }
+
+# Keep test assertions and overflow checks. Avoid linking debug data into the test harness.
+[profile.test]
+debug = 0
+
+# Normal release dependencies already default to opt-level = 3, while keeping
+# build scripts and proc-macros at opt-level = 0 (avoiding `package."*"`, which
+# overrides `build-override`). Optimize only the desktop crate for size ("z"):
+# ~29% faster compiles than -O3 while still optimizing monomorphized audio DSP
+# such as rubato::SincFixedIn<f32>. Non-upload CI builds override this to 0.
+[profile.release.package.meetily]
+opt-level = "z"
