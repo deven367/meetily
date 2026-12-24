@@ -1,10 +1,16 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
+const originalTauriCore = { ...(await import("@tauri-apps/api/core")) };
+const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const invokeMock = mock(async () => null);
 
 mock.module("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
 }));
+
+afterAll(() => {
+  mock.module("@tauri-apps/api/core", () => originalTauriCore);
+});
 
 function installLocalStorage() {
   const values = new Map();
@@ -52,6 +58,14 @@ describe("summary language local fallback", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     storageValues = installLocalStorage();
+  });
+
+  afterEach(() => {
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
   });
 
   test("reads summary language from local fallback when meeting has no folder", async () => {
