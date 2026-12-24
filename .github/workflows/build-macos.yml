@@ -99,7 +99,11 @@ jobs:
       - working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
-          bun test tests
+          # Run each test file in its own Bun process so mock.module() overrides
+          # never leak across files when ext4 directory order varies on Linux.
+          while IFS= read -r test_file; do
+            bun test "$test_file"
+          done < <(find tests -type f -name '*.test.*' | sort)
 
   build-macos:
     name: Build macOS (Apple Silicon)
