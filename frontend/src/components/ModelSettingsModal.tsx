@@ -107,6 +107,7 @@ interface ModelSettingsModalProps {
   onSave: (config: ModelConfig) => void;
   skipInitialFetch?: boolean; // Optional: skip fetching config from backend if parent manages it
   layout?: 'inline' | 'dialog';
+  localOnly?: boolean; // Edit only the passed config; never touch the shared (global) ConfigContext
 }
 
 async function openOllamaDownload() {
@@ -124,13 +125,14 @@ export function ModelSettingsModal({
   onSave,
   skipInitialFetch = false,
   layout = 'inline',
+  localOnly = false,
 }: ModelSettingsModalProps) {
   // Use ConfigContext if available, fallback to props for backward compatibility
   const configContext = useConfig();
-  const modelConfig = configContext?.modelConfig || propsModelConfig;
-  const setModelConfig = configContext?.setModelConfig || propsSetModelConfig;
+  const modelConfig = (!localOnly && configContext?.modelConfig) || propsModelConfig;
+  const setModelConfig = (!localOnly && configContext?.setModelConfig) || propsSetModelConfig;
   const providerApiKeys = configContext?.providerApiKeys;
-  const updateProviderApiKey = configContext?.updateProviderApiKey;
+  const updateProviderApiKey = localOnly ? undefined : configContext?.updateProviderApiKey;
 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
