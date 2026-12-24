@@ -44,6 +44,10 @@ A privacy-first AI meeting assistant that captures, transcribes, and summarizes 
 
 ---
 
+> **This is a fork** of [Zackriya-Solutions/meetily](https://github.com/Zackriya-Solutions/meetily), currently based on upstream v0.5.1. It adds opt-in cloud transcription (OpenAI and OpenRouter) and a number of bug fixes. Only macOS (Apple Silicon) is built here, and those builds are unsigned: see [Installation](#installation). The badges, official downloads, community links and Meetily PRO sections below describe the upstream project. Issues are disabled in this repository.
+
+---
+
 > **Meetily PRO Upgrade Offer** - Meetily PRO is available for users who need speaker identification, API, MCP and other integrations, advanced exports, custom summary workflows, and team-ready features. Use coupon code **LAUNCH20** for **20% off** until the next Meetily Community Edition release. Pro adds speaker identification (who said what), custom summary templates, PDF/DOCX export, and MCP, CLI and webhook integrations. [Explore Meetily PRO →](https://meetily.ai/pro/)
 
 ---
@@ -66,13 +70,13 @@ A privacy-first AI meeting assistant that captures, transcribes, and summarizes 
 
 ## Introduction
 
-Meetily is a privacy-first AI meeting assistant that runs entirely on your local machine. It captures your meetings, transcribes them in real-time, and generates summaries with a local model by default. Audio and transcription never leave your device. If you choose a cloud AI provider for summaries, only the transcript text is sent to it. This makes it the perfect solution for professionals and enterprises who need to maintain complete control over their sensitive information.
+Meetily is a privacy-first AI meeting assistant that runs entirely on your local machine. It captures your meetings, transcribes them in real-time, and generates summaries with a local model by default. Audio and transcription stay on your device unless you opt in to cloud transcription. If you choose a cloud AI provider for summaries, only the transcript text is sent to it. This makes it the perfect solution for professionals and enterprises who need to maintain complete control over their sensitive information.
 
 ## Why Meetily?
 
 While there are many meeting transcription tools available, this solution stands out by offering:
 
-- **Privacy First:** All processing happens locally on your device.
+- **Privacy First:** By default, all processing happens locally on your device.
 - **Cost-Effective:** Uses open-source AI models instead of expensive APIs.
 - **Flexible:** Works offline and supports multiple meeting platforms.
 - **Customizable:** Self-host and modify for your specific needs.
@@ -97,22 +101,38 @@ Whether you're a defense consultant, enterprise executive, legal professional, o
 
 ## Features
 
-- **Local First:** All processing is done on your machine. No data ever leaves your computer.
+- **Local First:** By default, all processing is done on your machine and no data leaves your computer.
 - **Real-time Transcription:** Get a live transcript of your meeting as it happens.
 - **AI-Powered Summaries:** Generate summaries of your meetings using powerful language models.
-- **Multi-Platform:** Native apps for Windows and macOS (Apple Silicon). On Linux, build from source.
+- **Multi-Platform:** Installers for Windows, macOS (Apple Silicon) and Linux, plus source builds.
 - **Open Source:** Meetily is open source and free to use.
 - **Flexible AI Provider Support:** Choose from Ollama (local), Claude, Groq, OpenRouter, or use your own OpenAI-compatible endpoint.
 - **Cloud Transcription (Opt-in):** Prefer the cloud for some meetings? Transcribe with **OpenAI** (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`) or **OpenRouter** models instead of local models. Local stays the default; no audio leaves your machine unless you switch providers.
 
 ## Installation
 
-### Windows and macOS
+### This fork: macOS (Apple Silicon)
+
+This fork publishes no releases. Its builds come from the [Build and Test - macOS](https://github.com/deven367/meetily/actions/workflows/build-macos.yml) workflow, require macOS 14.2 or newer, and are **not signed or notarized**.
+
+1. Open the latest successful, manually started run of that workflow and download the `meetily-macos-aarch64-release-<version>` artifact. This needs a GitHub sign-in, and artifacts are deleted after 30 days. Runs started by a push to `main` upload no artifact. If none is available, [build from source](docs/BUILDING.md).
+2. Unzip the artifact, open the `.dmg` inside and drag **meetily** to Applications.
+3. Open the app. macOS blocks the first launch because the build is not notarized. Go to **System Settings → Privacy & Security**, scroll to **Security** and click **Open Anyway**. On macOS 15 and later, right-clicking the app and choosing Open no longer bypasses the block. Alternatively, remove the quarantine flag in Terminal:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/meetily.app
+   ```
+
+> **Updates:** The in-app updater still points at the upstream release feed. Accepting an update replaces this fork's build with the upstream one, which does not include cloud transcription.
+
+### Upstream official builds: Windows and macOS
+
+The installers in the rest of this section (Windows, macOS and Linux) are published by the upstream project. They do not contain this fork's changes.
 
 | Platform | Download Link | Instructions |
 |----------|---------------|-------------|
-| **Windows (x64)** | [.exe installer](https://github.com/Zackriya-Solutions/meetily/releases/download/v0.5.0/meetily_0.5.0_x64-setup.exe) | Download and run the installer |
-| **macOS (Apple Silicon)** | [.dmg installer](https://github.com/Zackriya-Solutions/meetily/releases/download/v0.5.0/meetily_0.5.0_aarch64.dmg) | Open the installer, drag **Meetily** to Applications, then open it from Applications |
+| **Windows (x64)** | [.exe installer](https://github.com/Zackriya-Solutions/meetily/releases/download/v0.5.1/meetily_0.5.1_x64-setup.exe) | Download and run the installer |
+| **macOS (Apple Silicon)** | [.dmg installer](https://github.com/Zackriya-Solutions/meetily/releases/download/v0.5.1/meetily_0.5.1_aarch64.dmg) | Open the installer, drag **Meetily** to Applications, then open it from Applications |
 
 > **Windows compatibility:** The packaged installer uses a Vulkan-enabled Whisper build. It requires an AVX2-capable x64 CPU; AVX-512 is not required. CUDA acceleration requires a source build configured with a compatible NVIDIA CUDA toolchain.
 
@@ -198,7 +218,7 @@ Generate meeting summaries with your choice of AI provider. **Ollama** (local) i
 
 ### 🔒 Privacy-First Design
 
-All data stays on your machine. Transcription models, recordings, and transcripts are stored locally.
+By default, all data stays on your machine. Transcription models, recordings, and transcripts are stored locally.
 
 <p align="center">
     <img src="docs/settings.png" width="650" style="border-radius: 10px;" alt="Local Transcription and storage" />
@@ -226,7 +246,7 @@ Acceleration depends on the platform and build you use:
 
 - **macOS packages:** Metal and CoreML are enabled automatically.
 - **Windows packages:** Whisper is built with Vulkan support.
-- **Linux:** Build from source with the acceleration configuration appropriate for your system.
+- **Linux packages:** The `.deb` and AppImage use OpenBLAS (CPU acceleration). For GPU acceleration, build from source with the Vulkan or CUDA feature for your system.
 
 CUDA is available through an appropriately configured NVIDIA source build; the standard Windows installer does not select it automatically.
 
