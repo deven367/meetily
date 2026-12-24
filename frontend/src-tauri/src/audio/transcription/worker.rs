@@ -30,6 +30,7 @@ fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+#[cfg(any(debug_assertions, test))]
 fn should_log_transcript_snippet(accepted_count: u64) -> bool {
     accepted_count <= 5 || accepted_count % 25 == 0
 }
