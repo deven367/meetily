@@ -1006,12 +1006,68 @@ fn flush_signal(number: u64) -> AudioChunk {
     }
 }
 
+/// Microphone and system levels for the recording indicator: 0.0 for silence
+/// (-60 dBFS or quieter) up to 1.0 for full scale.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct RecordingAudioLevel {
+    pub microphone: f32,
+    pub system: f32,
+}
+
+pub type RecordingLevelCallback = Arc<dyn Fn(RecordingAudioLevel) + Send + Sync>;
+
+/// About 10 indicator updates per second.
+const LEVEL_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Map a window's sum of squares and sample count onto 0..1 by its RMS in
+/// dBFS (-60..0). An empty or invalid window is silence.
+fn bar_level((sum_of_squares, samples): (f32, usize)) -> f32 {
+    let level = 1.0 + (sum_of_squares / samples as f32).sqrt().log10() / 3.0;
+    if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Accumulates the chunks the pipeline already receives, so audio callbacks do
+/// no extra work and no capture stream is opened.
+struct LevelMeter {
+    microphone: (f32, usize),
+    system: (f32, usize),
+    window_start: std::time::Instant,
+}
+
+impl LevelMeter {
+    fn new(now: std::time::Instant) -> Self {
+        Self { microphone: (0.0, 0), system: (0.0, 0), window_start: now }
+    }
+
+    fn observe(&mut self, source: &DeviceType, samples: &[f32]) {
+        let window = match source {
+            DeviceType::Microphone => &mut self.microphone,
+            DeviceType::System => &mut self.system,
+        };
+        window.0 += samples.iter().map(|sample| sample * sample).sum::<f32>();
+        window.1 += samples.len();
+    }
+
+    /// The levels since the last update, once per interval. While inactive the
+    /// window is discarded and nothing is reported.
+    fn take(&mut self, active: bool, now: std::time::Instant) -> Option<RecordingAudioLevel> {
+        if active && now.duration_since(self.window_start) < LEVEL_UPDATE_INTERVAL {
+            return None;
+        }
+        let level = RecordingAudioLevel {
+            microphone: bar_level(std::mem::take(&mut self.microphone)),
+            system: bar_level(std::mem::take(&mut self.system)),
+        };
+        self.window_start = now;
+        active.then_some(level)
+    }
+}
+
 /// VAD-driven audio processing pipeline
 /// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-    #[allow(dead_code)] // held, not read
     state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
     sample_rate: u32,
@@ -1026,6 +1082,8 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    level_meter: LevelMeter,
+    level_callback: Option<RecordingLevelCallback>,
 }
 
 impl AudioPipeline {
@@ -1104,6 +1162,8 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            level_meter: LevelMeter::new(std::time::Instant::now()),
+            level_callback: None,  // Will be set by manager
         })
     }
 
@@ -1116,6 +1176,13 @@ impl AudioPipeline {
         // Previous bug: Loop checked `while self.state.is_recording()` which caused early exit when
         // stop_recording() was called, losing flush signals and remaining chunks in the pipeline
         loop {
+            // The receive timeout keeps this running when no audio arrives, so a
+            // source that stops delivering falls to zero.
+            if let Some(level) = self.level_meter.take(self.state.is_active(), std::time::Instant::now()) {
+                if let Some(report) = &self.level_callback {
+                    report(level);
+                }
+            }
             let wait = std::time::Duration::from_millis(50);
             // Receive audio chunks with timeout
             match tokio::time::timeout(
@@ -1135,6 +1202,8 @@ impl AudioPipeline {
                     if self.last_summary_time.elapsed() >= std::time::Duration::from_secs(60) {
                         self.emit_log_summary(false);
                     }
+
+                    self.level_meter.observe(&chunk.device_type, &chunk.data);
 
                     #[cfg(target_os = "linux")]
                     self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
@@ -1274,6 +1343,7 @@ impl AudioPipeline {
 pub struct AudioPipelineManager {
     pipeline_handle: Option<JoinHandle<Result<()>>>,
     audio_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    level_callback: Option<RecordingLevelCallback>,
 }
 
 impl AudioPipelineManager {
@@ -1281,7 +1351,13 @@ impl AudioPipelineManager {
         Self {
             pipeline_handle: None,
             audio_sender: None,
+            level_callback: None,
         }
+    }
+
+    /// Report microphone and system levels from pipelines started after this call
+    pub fn set_level_callback(&mut self, callback: RecordingLevelCallback) {
+        self.level_callback = Some(callback);
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
@@ -1323,6 +1399,7 @@ impl AudioPipelineManager {
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.level_callback = self.level_callback.clone();
 
         let handle = tokio::spawn(async move {
             pipeline.run().await
@@ -1398,7 +1475,49 @@ impl AudioPipelineManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{PipelineLogStats, VadOperation};
+    use super::{bar_level, DeviceType, LevelMeter, PipelineLogStats, RecordingAudioLevel, VadOperation, LEVEL_UPDATE_INTERVAL};
+
+    #[test]
+    fn bar_level_maps_rms_from_minus_60_dbfs_to_full_scale() {
+        assert_eq!(bar_level((0.0, 0)), 0.0); // nothing received
+        assert_eq!(bar_level((0.0, 4)), 0.0); // digital silence
+        assert_eq!(bar_level((4.0e-6, 4)), 0.0); // -60 dBFS
+        assert!((bar_level((4.0e-2, 4)) - 2.0 / 3.0).abs() < 1e-6); // -20 dBFS
+        assert_eq!(bar_level((4.0, 4)), 1.0); // 0 dBFS
+        assert_eq!(bar_level((64.0, 4)), 1.0); // overload
+        assert_eq!(bar_level((f32::NAN, 4)), 0.0);
+    }
+
+    #[test]
+    fn level_meter_reports_each_source_once_per_interval() {
+        let start = std::time::Instant::now();
+        let mut meter = LevelMeter::new(start);
+        meter.observe(&DeviceType::Microphone, &[1.0, -1.0]);
+        meter.observe(&DeviceType::Microphone, &[1.0]);
+        assert_eq!(meter.take(true, start + LEVEL_UPDATE_INTERVAL / 2), None);
+        assert_eq!(
+            meter.take(true, start + LEVEL_UPDATE_INTERVAL),
+            Some(RecordingAudioLevel { microphone: 1.0, system: 0.0 })
+        );
+        // The window restarts: a source that went quiet falls to zero.
+        meter.observe(&DeviceType::System, &[0.1, -0.1]);
+        assert_eq!(
+            meter.take(true, start + LEVEL_UPDATE_INTERVAL * 2),
+            Some(RecordingAudioLevel { microphone: 0.0, system: bar_level((0.02, 2)) })
+        );
+    }
+
+    #[test]
+    fn level_meter_reports_nothing_while_inactive_and_drops_that_audio() {
+        let start = std::time::Instant::now();
+        let mut meter = LevelMeter::new(start);
+        meter.observe(&DeviceType::Microphone, &[1.0]);
+        assert_eq!(meter.take(false, start + LEVEL_UPDATE_INTERVAL), None);
+        assert_eq!(
+            meter.take(true, start + LEVEL_UPDATE_INTERVAL * 2),
+            Some(RecordingAudioLevel { microphone: 0.0, system: 0.0 })
+        );
+    }
 
     #[test]
     fn logging_pipeline_diagnostics_aggregate_and_reset() {
@@ -1655,5 +1774,47 @@ mod pipeline_flush_tests {
             recorded.extend(chunk.data);
         }
         assert_eq!(recorded, vec![0.75; 40_000]);
+    }
+
+    #[tokio::test]
+    async fn recording_pipeline_reports_levels_only_while_active() {
+        let state = RecordingState::new();
+        let (transcription_sender, _transcription) = mpsc::unbounded_channel();
+        let (level_sender, mut levels) = mpsc::unbounded_channel();
+        let mut manager = AudioPipelineManager::new();
+        manager.set_level_callback(Arc::new(move |level| { let _ = level_sender.send(level); }));
+        manager
+            .start(
+                state.clone(), transcription_sender, 0, 48000, None,
+                "mic".into(), InputDeviceKind::Wired, "system".into(), InputDeviceKind::Wired,
+            )
+            .unwrap();
+        state.start_recording().unwrap();
+        state
+            .send_audio_chunk(AudioChunk {
+                data: vec![1.0; 1000],
+                sample_rate: 48000,
+                timestamp: 0.0,
+                chunk_id: 0,
+                device_type: DeviceType::Microphone,
+            })
+            .unwrap();
+        let level = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let level = levels.recv().await.unwrap();
+                if level.microphone > 0.0 { break level; }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(level, RecordingAudioLevel { microphone: 1.0, system: 0.0 });
+
+        state.stop_recording();
+        // Let an update that raced the stop land before checking for more.
+        tokio::time::sleep(LEVEL_UPDATE_INTERVAL).await;
+        while levels.try_recv().is_ok() {}
+        tokio::time::sleep(LEVEL_UPDATE_INTERVAL * 3).await;
+        assert!(levels.try_recv().is_err(), "levels reported after stop");
+        manager.stop().await.unwrap();
     }
 }

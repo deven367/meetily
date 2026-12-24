@@ -17,7 +17,6 @@ import { toast } from 'sonner';
 
 interface RecordingControlsProps {
   isRecording: boolean;
-  barHeights: string[];
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => void;
   onTranscriptReceived: (summary: SummaryResponse) => void;
@@ -34,7 +33,6 @@ interface RecordingControlsProps {
 
 export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
-  barHeights,
   onRecordingStop,
   onRecordingStart,
   onTranscriptReceived,
@@ -64,6 +62,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const [isValidatingModel, setIsValidatingModel] = useState(false);
   const [speechDetected, setSpeechDetected] = useState(false);
   const [deviceError, setDeviceError] = useState<{ title: string, message: string } | null>(null);
+  // Microphone/system level (0..1) from the Rust recording pipeline
+  const [audioLevel, setAudioLevel] = useState(0);
 
   const currentTime = 0;
   const duration = 0;
@@ -256,6 +256,24 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       // Cleanup on unmount if needed
     };
   }, []);
+
+  useEffect(() => {
+    if (!isRecording || isPaused) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ microphone: number; system: number }>('recording-audio-level', ({ payload }) => {
+      setAudioLevel(Math.max(payload.microphone, payload.system));
+    }).then(stop => {
+      // Registration can finish after a pause or unmount
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch(error => console.error('Failed to listen for recording levels:', error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+      setAudioLevel(0);
+    };
+  }, [isRecording, isPaused]);
 
   useEffect(() => {
     console.log('Setting up recording event listeners');
@@ -473,13 +491,13 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   )}
 
                   <div className="flex items-center space-x-1 mx-4">
-                    {barHeights.map((height, index) => (
+                    {[20, 26, 20].map((range, index) => (
                       <div
                         key={index}
                         className={`w-1 rounded-full transition-all duration-200 ${isPaused ? 'bg-orange-500' : 'bg-red-500'
                           }`}
                         style={{
-                          height: isRecording && !isPaused ? height : '4px',
+                          height: `${4 + range * audioLevel}px`,
                           opacity: isPaused ? 0.6 : 1,
                         }}
                       />
