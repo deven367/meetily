@@ -35,6 +35,46 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Route Cmd+Q and Quit in the app menu through `AppHandle::exit`.
+///
+/// The predefined item in Tauri's default menu terminates the process without
+/// `RunEvent::ExitRequested`, so a recording in progress could not be finished first.
+#[cfg(target_os = "macos")]
+pub fn install_app_menu_quit<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    use tauri::menu::MenuItemKind;
+
+    const APP_QUIT_ID: &str = "app-quit";
+
+    let menu_items = app.menu().map(|menu| menu.items()).transpose()?.unwrap_or_default();
+    let Some(MenuItemKind::Submenu(app_menu)) = menu_items.first() else {
+        log::warn!("App menu not found; Cmd+Q keeps the system behavior");
+        return Ok(());
+    };
+    let app_menu_items = app_menu.items()?;
+    let predefined_quit = match app_menu_items.last() {
+        Some(MenuItemKind::Predefined(item)) => {
+            item.text()?.trim_start_matches('&').starts_with("Quit")
+        }
+        _ => false,
+    };
+    if !predefined_quit {
+        log::warn!("Quit not found in the app menu; Cmd+Q keeps the system behavior");
+        return Ok(());
+    }
+
+    let quit = MenuItemBuilder::with_id(APP_QUIT_ID, format!("Quit {}", app.package_info().name))
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
+    app_menu.append(&quit)?;
+    app_menu.remove_at(app_menu_items.len() - 1)?;
+    app.on_menu_event(|app, event| {
+        if event.id.as_ref() == APP_QUIT_ID {
+            app.exit(0);
+        }
+    });
+    Ok(())
+}
+
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     match item_id {
         "toggle_recording" => toggle_recording_handler(app),

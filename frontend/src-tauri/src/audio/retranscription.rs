@@ -77,6 +77,12 @@ pub struct RetranscriptionError {
     pub error: String,
 }
 
+/// Whether a batch job with this provider runs in the cloud and therefore never
+/// loads a local Whisper or Parakeet engine. Any other value means a local engine.
+pub(super) fn is_cloud_provider(provider: Option<&str>) -> bool {
+    matches!(provider, Some("openai") | Some("openrouter"))
+}
+
 /// Check if retranscription is currently in progress
 pub fn is_retranscription_in_progress() -> bool {
     RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst)
@@ -103,10 +109,14 @@ pub async fn start_retranscription<R: Runtime>(
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let use_cloud = is_cloud_provider(provider.as_deref());
     let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider).await;
 
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    // Unload the engine after the batch job (success, failure, or cancellation).
+    // A cloud job loaded none, so any loaded engine belongs to someone else.
+    if !use_cloud {
+        super::common::unload_engine_after_batch(use_parakeet).await;
+    }
 
     // Guard will automatically clear flag on drop
     // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -183,7 +193,7 @@ async fn run_retranscription<R: Runtime>(
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
-    let use_cloud = matches!(provider.as_deref(), Some("openai") | Some("openrouter"));
+    let use_cloud = is_cloud_provider(provider.as_deref());
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
@@ -198,7 +208,7 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    // Decode the audio file (CPU-intensive, run in blocking task)
+    // Decode the audio file to 16kHz mono (CPU-intensive, run in blocking task)
     let path_for_decode = audio_path.clone();
     let decoded = tokio::task::spawn_blocking(move || {
         decode_audio_file(&path_for_decode)
@@ -209,23 +219,9 @@ async fn run_retranscription<R: Runtime>(
 
     info!(
         "Decoded audio: {:.2}s, {}Hz, {} channels",
-        duration_seconds, decoded.sample_rate, decoded.channels
+        duration_seconds, decoded.source_sample_rate, decoded.source_channels
     );
-
-    emit_progress(&app, &meeting_id, "decoding", 15, "Converting audio format...");
-
-    // Check for cancellation
-    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
-    }
-
-    // Convert to 16kHz mono format (CPU-intensive, run in blocking task)
-    let audio_samples = tokio::task::spawn_blocking(move || {
-        decoded.to_whisper_format()
-    })
-    .await
-    .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
-    info!("Converted to 16kHz mono format: {} samples", audio_samples.len());
+    let audio_samples = decoded.samples;
 
     emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
 
@@ -325,7 +321,7 @@ async fn run_retranscription<R: Runtime>(
     const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
 
     let mut processable_segments: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
-    for segment in &speech_segments {
+    for segment in speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
             debug!(
                 "Splitting large segment ({:.0}ms, {} samples) at silence boundaries",
@@ -333,11 +329,11 @@ async fn run_retranscription<R: Runtime>(
                 segment.samples.len()
             );
 
-            let sub_segments = split_segment_at_silence(segment, MAX_SEGMENT_SAMPLES);
+            let sub_segments = split_segment_at_silence(&segment, MAX_SEGMENT_SAMPLES);
             debug!("Split into {} sub-segments", sub_segments.len());
             processable_segments.extend(sub_segments);
         } else {
-            processable_segments.push(segment.clone());
+            processable_segments.push(segment);
         }
     }
 
@@ -862,6 +858,17 @@ pub async fn is_retranscription_in_progress_command() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batch jobs unload the local engine afterwards only if they may have loaded one
+    #[test]
+    fn only_cloud_providers_leave_the_local_engine_alone() {
+        for provider in ["openai", "openrouter"] {
+            assert!(is_cloud_provider(Some(provider)), "{provider}");
+        }
+        for provider in [None, Some("whisper"), Some("localWhisper"), Some("parakeet")] {
+            assert!(!is_cloud_provider(provider), "{provider:?}");
+        }
+    }
 
     #[test]
     fn test_create_transcript_segments_empty() {

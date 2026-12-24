@@ -1,7 +1,7 @@
 // Audio file import module - allows importing external audio files as new meetings
 
 use crate::api::TranscriptSegment;
-use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
+use crate::audio::decoder::{decode_audio_file_with_progress, measure_audio_duration};
 use crate::audio::vad::get_speech_chunks_with_progress;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
@@ -21,6 +21,7 @@ use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
+use super::retranscription::is_cloud_provider;
 
 /// Global flag to track if import is in progress
 static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -176,8 +177,7 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
                 "Metadata extraction failed: {}, falling back to full decode",
                 e
             );
-            let decoded = decode_audio_file(path)?;
-            decoded.duration_seconds
+            measure_audio_duration(path)?
         }
     };
 
@@ -267,6 +267,7 @@ pub async fn start_import<R: Runtime>(
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
 
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let use_cloud = is_cloud_provider(provider.as_deref());
     let result = run_import(
         app.clone(),
         source_path,
@@ -277,8 +278,11 @@ pub async fn start_import<R: Runtime>(
     )
     .await;
 
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    // Unload the engine after the batch job (success, failure, or cancellation).
+    // A cloud job loaded none, so any loaded engine belongs to someone else.
+    if !use_cloud {
+        super::common::unload_engine_after_batch(use_parakeet).await;
+    }
 
     // Guard will automatically clear flag on drop
     // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -331,7 +335,7 @@ async fn run_import<R: Runtime>(
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
-    let use_cloud = matches!(provider.as_deref(), Some("openai") | Some("openrouter"));
+    let use_cloud = is_cloud_provider(provider.as_deref());
 
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
@@ -380,11 +384,11 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "decoding", 15, "Decoding audio file...");
 
-    // Decode the audio file with progress updates
+    // Decode the audio file to 16kHz mono with progress updates
     let app_for_decode = app.clone();
     let decode_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map decode progress: 15% + (progress * 0.05) to go from 15% to 20%
-        let overall_progress = 15 + ((progress as f32 * 0.05) as u32);
+        // Map decode progress: 15% + (progress * 0.1) to go from 15% to 25%
+        let overall_progress = 15 + ((progress as f32 * 0.1) as u32);
         emit_progress(&app_for_decode, "decoding", overall_progress, msg);
     });
 
@@ -398,34 +402,9 @@ async fn run_import<R: Runtime>(
 
     info!(
         "Decoded audio: {:.2}s, {}Hz, {} channels",
-        duration_seconds, decoded.sample_rate, decoded.channels
+        duration_seconds, decoded.source_sample_rate, decoded.source_channels
     );
-
-    emit_progress(&app, "resampling", 20, "Converting audio format...");
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Convert to 16kHz mono format with progress updates
-    let app_for_resample = app.clone();
-    let resample_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map resample progress: 20% + (progress * 0.05) to go from 20% to 25%
-        let overall_progress = 20 + ((progress as f32 * 0.05) as u32);
-        emit_progress(&app_for_resample, "resampling", overall_progress, msg);
-    });
-
-    let audio_samples = tokio::task::spawn_blocking(move || {
-        decoded.to_whisper_format_with_progress(Some(resample_progress))
-    })
-    .await
-    .map_err(|e| anyhow!("Resample task join error: {}", e))?;
-    info!(
-        "Converted to 16kHz mono format: {} samples",
-        audio_samples.len()
-    );
+    let audio_samples = decoded.samples;
 
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
@@ -540,7 +519,7 @@ async fn run_import<R: Runtime>(
     const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
 
     let mut processable_segments: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
-    for segment in &speech_segments {
+    for segment in speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
             debug!(
                 "Splitting large segment ({:.0}ms, {} samples) at silence boundaries",
@@ -548,11 +527,11 @@ async fn run_import<R: Runtime>(
                 segment.samples.len()
             );
 
-            let sub_segments = split_segment_at_silence(segment, MAX_SEGMENT_SAMPLES);
+            let sub_segments = split_segment_at_silence(&segment, MAX_SEGMENT_SAMPLES);
             debug!("Split into {} sub-segments", sub_segments.len());
             processable_segments.extend(sub_segments);
         } else {
-            processable_segments.push(segment.clone());
+            processable_segments.push(segment);
         }
     }
 
@@ -1278,19 +1257,15 @@ mod tests {
         let decoded = crate::audio::decoder::decode_audio_file(path)
             .expect("Failed to decode audio file");
         println!(
-            "Decoded: {:.2}s, {}Hz, {} channels, {} samples",
+            "Decoded: {:.2}s, {}Hz, {} channels, {} samples at 16kHz mono",
             decoded.duration_seconds,
-            decoded.sample_rate,
-            decoded.channels,
+            decoded.source_sample_rate,
+            decoded.source_channels,
             decoded.samples.len()
         );
+        let samples = decoded.samples;
 
-        // Step 2: Resample to 16kHz mono
-        println!("Resampling to 16kHz mono...");
-        let samples = decoded.to_whisper_format();
-        println!("Resampled: {} samples ({:.2}s at 16kHz)", samples.len(), samples.len() as f64 / 16000.0);
-
-        // Step 3: Run VAD with both redemption times and compare
+        // Step 2: Run VAD with both redemption times and compare
         for redemption_ms in [400u32, 2000] {
             println!("\n--- VAD with redemption_time={}ms ---", redemption_ms);
             let segments = crate::audio::vad::get_speech_chunks_with_progress(

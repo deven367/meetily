@@ -251,25 +251,19 @@ pub async fn open_database_folder(app: AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn()
+        crate::utils::spawn_and_reap(std::process::Command::new("explorer").arg(&folder_path))
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&folder_path)
-            .spawn()
+        crate::utils::spawn_and_reap(std::process::Command::new("open").arg(&folder_path))
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
 
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn()
+        crate::utils::spawn_and_reap(std::process::Command::new("xdg-open").arg(&folder_path))
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
 

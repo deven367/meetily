@@ -116,6 +116,40 @@ mod tests {
     }
 }
 
+/// Start a program that nothing waits for, such as a file manager.
+///
+/// On Unix an exited child stays a zombie until its parent waits for it, and dropping
+/// `Child` does not do that. A short-lived thread waits, so callers never block.
+pub(crate) fn spawn_and_reap(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>> {
+    let mut child = command.spawn()?;
+    std::thread::Builder::new()
+        .name("child-reaper".to_string())
+        .spawn(move || child.wait())
+}
+
+#[cfg(all(test, unix))]
+mod spawn_and_reap_tests {
+    use super::spawn_and_reap;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waits_for_the_child_without_blocking_the_caller() {
+        let started = Instant::now();
+        let reaper = spawn_and_reap(Command::new("sh").args(["-c", "sleep 1; exit 3"])).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(900));
+        // An exit status is only available once the child has been reaped
+        assert_eq!(reaper.join().unwrap().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn reports_a_program_that_cannot_start() {
+        assert!(spawn_and_reap(&mut Command::new("meetily-no-such-program")).is_err());
+    }
+}
+
 /// Opens macOS System Settings to a specific privacy preference pane
 #[cfg(target_os = "macos")]
 #[tauri::command]
@@ -126,9 +160,7 @@ pub async fn open_system_settings(preference_pane: String) -> Result<(), String>
     let url = format!("x-apple.systempreferences:com.apple.preference.security?{}", preference_pane);
 
     // Use the 'open' command on macOS to open the URL
-    Command::new("open")
-        .arg(&url)
-        .spawn()
+    spawn_and_reap(Command::new("open").arg(&url))
         .map_err(|e| format!("Failed to open system settings: {}", e))?;
 
     Ok(())
