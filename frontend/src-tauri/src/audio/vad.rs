@@ -19,7 +19,13 @@ pub struct SpeechSegment {
 
 /// Processes audio in 30ms chunks but returns complete speech segments
 pub struct ContinuousVadProcessor {
+    config: VadConfig,
     session: VadSession,
+    /// The session ended with a flush; the next chunk needs a new one.
+    session_ended: bool,
+    /// Samples consumed by ended sessions. Sessions count from zero, so this
+    /// turns their timestamps into positions on the continuous timeline.
+    timeline_offset_samples: usize,
     chunk_size: usize,
     sample_rate: u32,
     buffer: Vec<f32>,
@@ -73,7 +79,10 @@ impl ContinuousVadProcessor {
               input_sample_rate, VAD_SAMPLE_RATE, vad_chunk_size);
 
         Ok(Self {
+            config,
             session,
+            session_ended: false,
+            timeline_offset_samples: 0,
             chunk_size: vad_chunk_size,
             sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
             buffer: Vec::with_capacity(vad_chunk_size * 2),
@@ -161,8 +170,33 @@ impl ContinuousVadProcessor {
         Ok(resampled)
     }
 
-    /// Flush any remaining audio and return final speech segments
+    /// Close any speech in progress and return the final speech segments.
+    ///
+    /// This ends the VAD session. Audio processed afterwards starts a new one that
+    /// shares no speech, padding, or model state with the audio before the flush;
+    /// its timestamps continue on the same timeline.
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+        let consumed_samples = self.processed_samples + self.buffer.len();
+        let segments = self.flush_session();
+        if consumed_samples > 0 {
+            self.session_ended = true;
+            self.timeline_offset_samples += consumed_samples;
+            self.buffer.clear();
+            self.current_speech.clear();
+            self.in_speech = false;
+            self.processed_samples = 0;
+            self.speech_start_sample = 0;
+            self.last_logged_state = false;
+            self.large_speech_buffer_warned = false;
+        }
+        segments
+    }
+
+    fn timeline_offset_ms(&self) -> f64 {
+        self.timeline_offset_samples as f64 / VAD_SAMPLE_RATE as f64 * 1000.0
+    }
+
+    fn flush_session(&mut self) -> Result<Vec<SpeechSegment>> {
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
               self.in_speech, self.current_speech.len(), self.buffer.len(), self.speech_segments.len());
 
@@ -208,8 +242,10 @@ impl ContinuousVadProcessor {
             }
             let samples = active_speech[..real_sample_count].to_vec();
             let start_ms =
-                (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
-            let end_ms = (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+                self.timeline_offset_ms()
+                    + (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+            let end_ms = self.timeline_offset_ms()
+                + (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
 
             debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
                   start_ms, end_ms, end_ms - start_ms, samples.len());
@@ -235,6 +271,14 @@ impl ContinuousVadProcessor {
     }
 
     fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+        // Created here rather than in flush(), so stopping never loads a model
+        // that will not be used.
+        if self.session_ended {
+            self.session = VadSession::new(self.config)
+                .map_err(|e| anyhow!("Failed to create VAD session: {:?}", e))?;
+            self.session_ended = false;
+        }
+
         let current_speech_size = self.current_speech.len();
         if current_speech_size > 1_000_000 && !self.large_speech_buffer_warned {
             warn!("VAD speech buffer exceeded 1,000,000 samples");
@@ -284,8 +328,8 @@ impl ContinuousVadProcessor {
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
                             samples: speech_samples,
-                            start_timestamp_ms: start_timestamp_ms as f64,
-                            end_timestamp_ms: end_timestamp_ms as f64,
+                            start_timestamp_ms: self.timeline_offset_ms() + start_timestamp_ms as f64,
+                            end_timestamp_ms: self.timeline_offset_ms() + end_timestamp_ms as f64,
                             confidence: 0.9, // VAD confidence
                         };
 
@@ -434,7 +478,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Generate synthetic speech-like audio with alternating speech/silence
@@ -764,5 +808,85 @@ mod tests {
             processor.flush().expect("second flush failed").is_empty(),
             "flush() must not emit the same forced segment twice"
         );
+    }
+
+    /// A sustained vowel. Silero keeps hearing it as speech, unlike
+    /// `generate_test_audio_with_speech`, which it stops recognising after 1.6s.
+    pub(in crate::audio) fn generate_sustained_vowel(duration_seconds: f32, sample_rate: u32) -> Vec<f32> {
+        const FORMANTS_HZ: [f32; 3] = [300.0, 2300.0, 3000.0];
+        const PITCH_HZ: f32 = 200.0;
+        const VIBRATO: f32 = 0.05;
+        let tau = 2.0 * std::f32::consts::PI;
+        (0..(duration_seconds * sample_rate as f32).round() as usize)
+            .map(|i| {
+                let time = i as f32 / sample_rate as f32;
+                let phase = PITCH_HZ
+                    * (tau * time + VIBRATO / 5.0 * (1.0 - (tau * 5.0 * time).cos()));
+                let voice: f32 = (1..30)
+                    .map(|harmonic| {
+                        let harmonic = harmonic as f32;
+                        let gain: f32 = FORMANTS_HZ
+                            .iter()
+                            .map(|formant| {
+                                (-((harmonic * PITCH_HZ - formant) / 150.0).powi(2) / 2.0).exp()
+                            })
+                            .sum();
+                        (gain + 0.02) * (harmonic * phase).sin()
+                    })
+                    .sum();
+                let loudness = 1.0 - 0.7 * (0.5 + 0.5 * (tau * 4.0 * time).cos());
+                (0.15 * voice * loudness).clamp(-0.99, 0.99)
+            })
+            .collect()
+    }
+
+    /// Pausing flushes mid-sentence: the open segment must come out at once, and audio
+    /// after the pause must not be merged with it or repeat any of it.
+    #[test]
+    fn flush_mid_speech_emits_segment_and_next_audio_starts_a_clean_session() {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        // 100 samples past a frame boundary, so the flush has to pad its last frame
+        let before = &generate_sustained_vowel(3.0, 16000)[..46_180];
+        assert!(processor.process_audio(before).unwrap().is_empty());
+        assert!(processor.in_speech, "fixture must pause mid-speech");
+
+        let first = processor.flush().unwrap();
+        assert_eq!(first.len(), 1);
+        let first_end_ms = 46_180.0 / 16.0;
+        assert_eq!(first[0].end_timestamp_ms, first_end_ms);
+        assert!(!processor.in_speech);
+        assert!(processor.flush().unwrap().is_empty());
+
+        // Speech resumes immediately, so pre-speech padding would reach back across the pause
+        let after = generate_sustained_vowel(3.0, 16000);
+        let mut second = processor.process_audio(&after).unwrap();
+        second.extend(processor.flush().unwrap());
+        assert_eq!(second.len(), 1);
+        assert!(
+            second[0].start_timestamp_ms >= first_end_ms,
+            "resumed segment starts at {}ms, before the pause at {first_end_ms}ms",
+            second[0].start_timestamp_ms
+        );
+        assert_eq!(second[0].end_timestamp_ms, first_end_ms + 3000.0);
+        let start = ((second[0].start_timestamp_ms - first_end_ms) * 16.0).round() as usize;
+        assert_eq!(
+            second[0].samples.as_slice(),
+            &after[start..],
+            "resumed segment must contain only audio from after the pause"
+        );
+    }
+
+    #[test]
+    fn segment_closed_by_silence_after_a_flush_stays_on_the_timeline() {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        assert!(processor.process_audio(&[0.0; 32_000]).unwrap().is_empty());
+        assert!(processor.flush().unwrap().is_empty());
+
+        let mut audio = generate_sustained_vowel(3.0, 16000);
+        audio.resize(6 * 16000, 0.0);
+        let segments = processor.process_audio(&audio).unwrap();
+        assert!(!segments.is_empty());
+        assert!(segments[0].start_timestamp_ms >= 2000.0);
+        assert!(segments.last().unwrap().end_timestamp_ms <= 8000.0);
     }
 }

@@ -473,12 +473,22 @@ impl RecordingManager {
     /// Pause the current recording session
     pub fn pause_recording(&self) -> Result<()> {
         info!("Pausing recording");
-        self.state.pause_recording()
+        self.state.pause_recording()?;
+        // Transcribe speech cut off by the pause now instead of merging it with
+        // whatever is said after resuming
+        self.pipeline_manager.flush();
+        Ok(())
     }
 
     /// Resume the current recording session
     pub fn resume_recording(&self) -> Result<()> {
         info!("Resuming recording");
+        // A capture callback can pass the pause check just before the pause and deliver
+        // after its flush. Clear that remainder while paused, so audio after the resume
+        // starts clean.
+        if self.state.is_paused() {
+            self.pipeline_manager.flush();
+        }
         self.state.resume_recording()
     }
 
@@ -725,5 +735,85 @@ mod linux_shutdown_tests {
         assert!(receiver.recv().await.is_some());
         assert!(receiver.recv().await.is_none());
         assert!(!manager.state.is_recording());
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use super::super::device_detection::InputDeviceKind;
+    use super::super::recording_state::DeviceType;
+    use super::super::vad::tests::generate_sustained_vowel;
+
+    /// Send microphone audio in 10ms chunks, as a capture callback would.
+    fn send(state: &RecordingState, audio: &[f32], position: usize) {
+        for (index, data) in audio.chunks(480).enumerate() {
+            state
+                .send_audio_chunk(AudioChunk {
+                    data: data.to_vec(),
+                    sample_rate: 48000,
+                    timestamp: (position + index * 480) as f64 / 48000.0,
+                    chunk_id: index as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+    }
+
+    async fn next_segment(receiver: &mut mpsc::UnboundedReceiver<AudioChunk>) -> AudioChunk {
+        tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
+            .await
+            .expect("no speech segment was sent for transcription")
+            .expect("transcription channel closed")
+    }
+
+    #[tokio::test]
+    async fn pause_mid_sentence_transcribes_at_once_and_resume_starts_a_new_segment() {
+        let mut manager = RecordingManager::new();
+        let (transcription_sender, mut transcription) = mpsc::unbounded_channel();
+        let (recording_sender, mut recording) = mpsc::unbounded_channel();
+        manager
+            .pipeline_manager
+            .start(
+                manager.state.clone(), transcription_sender, 0, 48000, Some(recording_sender),
+                "mic".into(), InputDeviceKind::Wired, "none".into(), InputDeviceKind::Unknown,
+            )
+            .unwrap();
+        manager.state.start_recording().unwrap();
+        assert!(manager.resume_recording().is_err(), "nothing is paused yet");
+
+        // 3.1s of uninterrupted speech; the last 100ms do not fill a mixing window
+        let speech = generate_sustained_vowel(3.1, 48000);
+        send(&manager.state, &speech, 0);
+        manager.pause_recording().unwrap();
+
+        // Nothing but the pause can close this segment: no silence follows the speech
+        let before = next_segment(&mut transcription).await;
+        let before_end = before.timestamp + before.data.len() as f64 / 16000.0;
+        assert!((before_end - 3.1).abs() < 0.01, "pre-pause segment ends at {before_end}s");
+
+        // Audio captured while paused is discarded
+        send(&manager.state, &speech, speech.len());
+        manager.resume_recording().unwrap();
+        send(&manager.state, &speech, speech.len());
+        manager.state.stop_recording();
+        manager.pipeline_manager.force_flush_and_stop().await.unwrap();
+
+        let after = next_segment(&mut transcription).await;
+        assert!(
+            after.timestamp >= 3.09,
+            "post-resume segment starts at {}s, before the pause",
+            after.timestamp
+        );
+        let after_end = after.timestamp + after.data.len() as f64 / 16000.0;
+        assert!((after_end - 6.2).abs() < 0.01, "post-resume segment ends at {after_end}s");
+        assert!(transcription.recv().await.is_none());
+
+        // The recording holds all audio from before and after the pause, without a gap
+        let mut recorded = Vec::new();
+        while let Some(chunk) = recording.recv().await {
+            recorded.extend(chunk.data);
+        }
+        assert_eq!(recorded, [speech.as_slice(), speech.as_slice()].concat());
     }
 }

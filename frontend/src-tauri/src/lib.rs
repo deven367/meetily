@@ -65,6 +65,7 @@ use audio::{list_audio_devices, AudioDevice, trigger_audio_permission};
 use log::{error as log_error, info as log_info};
 use notifications::commands::NotificationManagerState;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::RwLock;
 
@@ -554,6 +555,86 @@ pub fn get_language_preference_internal() -> Option<String> {
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
 }
 
+/// How long quitting may wait for the recording. Stopping saves the audio only after
+/// transcribing the remaining speech, for which it allows 10 minutes by itself. The app
+/// stays responsive and shows the progress meanwhile.
+const EXIT_FINALIZE_LIMIT: Duration = Duration::from_secs(11 * 60);
+
+/// The same limit when the event loop is already ending and the app cannot respond.
+const EXIT_FINALIZE_LIMIT_BLOCKING: Duration = Duration::from_secs(60);
+
+/// A quit is waiting for the recording to be finalized.
+static EXIT_FINALIZING: AtomicBool = AtomicBool::new(false);
+
+/// Finalizing ended or ran out of time, so nothing holds back the exit anymore.
+static EXIT_FINALIZED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExitAction {
+    Proceed,
+    /// Hold the exit back and finalize the recording
+    Finalize,
+    /// Hold the exit back; an earlier request is finalizing the recording
+    AlreadyFinalizing,
+}
+
+fn exit_action(
+    recording: bool,
+    exit_code: Option<i32>,
+    finalized: bool,
+    finalizing: &AtomicBool,
+) -> ExitAction {
+    // Tauri ignores prevent_exit() for a restart; RunEvent::Exit finalizes instead
+    let restarting = exit_code == Some(tauri::RESTART_EXIT_CODE);
+    if !recording || restarting || finalized {
+        ExitAction::Proceed
+    } else if finalizing.swap(true, Ordering::SeqCst) {
+        ExitAction::AlreadyFinalizing
+    } else {
+        ExitAction::Finalize
+    }
+}
+
+/// Run `task` to its end, but give up waiting after `limit`. Returns whether it finished.
+async fn finish_within(
+    limit: Duration,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> bool {
+    // Spawned, so that even a step that blocks its thread cannot outlast the limit
+    match tokio::time::timeout(limit, tauri::async_runtime::spawn(task)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            log::error!("Finalizing the recording before exit failed: {}", e);
+            false
+        }
+        Err(_) => {
+            log::error!("Recording not finalized within {:?}, exiting anyway", limit);
+            false
+        }
+    }
+}
+
+/// Stop and save the recording in progress, or wait for a stop that is already running.
+async fn stop_recording_for_exit<R: Runtime>(app: AppHandle<R>) {
+    use audio::recording_commands::{is_recording, stop_recording, RecordingArgs, StopOutcome};
+
+    while is_recording().await {
+        match stop_recording(app.clone(), RecordingArgs { save_path: String::new() }).await {
+            Ok(StopOutcome::AlreadyStopping) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(outcome) => {
+                log::info!("Recording finalized before exit: {:?}", outcome);
+                return;
+            }
+            Err(e) => {
+                log::error!("Failed to stop recording before exit: {}", e);
+                return;
+            }
+        }
+    }
+}
+
 pub fn run() {
     let mut builder = tauri::Builder::default();
 
@@ -633,6 +714,11 @@ pub fn run() {
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
+            }
+
+            #[cfg(target_os = "macos")]
+            if let Err(e) = tray::install_app_menu_quit(_app.handle()) {
+                log::error!("Failed to route Cmd+Q through the exit handler: {}", e);
             }
 
             // Initialize notification system with proper defaults
@@ -965,7 +1051,48 @@ pub fn run() {
                 tauri::RunEvent::Reopen { .. } => {
                     tray::focus_main_window(_app_handle);
                 }
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    let recording = tauri::async_runtime::block_on(
+                        audio::recording_commands::is_recording(),
+                    );
+                    let finalized = EXIT_FINALIZED.load(Ordering::SeqCst);
+                    match exit_action(recording, code, finalized, &EXIT_FINALIZING) {
+                        ExitAction::Proceed => {}
+                        ExitAction::AlreadyFinalizing => {
+                            api.prevent_exit();
+                            log::info!("Exit already waiting for the recording to be saved");
+                        }
+                        ExitAction::Finalize => {
+                            api.prevent_exit();
+                            log::info!("Exit requested while recording, saving it first...");
+                            let app = _app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                // Show the shutdown progress instead of appearing to ignore Quit
+                                tray::focus_main_window(&app);
+                                tray::set_tray_state(&app, tray::RecordingState::Stopping);
+                                finish_within(EXIT_FINALIZE_LIMIT, stop_recording_for_exit(app.clone())).await;
+                                EXIT_FINALIZED.store(true, Ordering::SeqCst);
+                                app.exit(code.unwrap_or(0));
+                            });
+                        }
+                    }
+                }
                 tauri::RunEvent::Exit => {
+                    // Exits that cannot be held back: Quit in the macOS Dock menu, logging
+                    // out, and restarting after an update
+                    if !EXIT_FINALIZED.load(Ordering::SeqCst) {
+                        tauri::async_runtime::block_on(async {
+                            if audio::recording_commands::is_recording().await {
+                                log::info!("Exiting while recording, saving it first...");
+                                finish_within(
+                                    EXIT_FINALIZE_LIMIT_BLOCKING,
+                                    stop_recording_for_exit(_app_handle.clone()),
+                                )
+                                .await;
+                            }
+                        });
+                    }
+
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {
                         // Clean up database connection and checkpoint WAL
@@ -1050,5 +1177,44 @@ mod tests {
         .unwrap();
 
         assert_eq!(logger, ("stream", false));
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::{exit_action, finish_within, ExitAction};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn repeated_quit_requests_finalize_the_recording_once() {
+        let finalizing = AtomicBool::new(false);
+        assert_eq!(exit_action(true, Some(0), false, &finalizing), ExitAction::Finalize);
+        assert_eq!(exit_action(true, Some(0), false, &finalizing), ExitAction::AlreadyFinalizing);
+        assert_eq!(exit_action(true, None, false, &finalizing), ExitAction::AlreadyFinalizing);
+        // The exit requested by the finalizer itself, also when stopping failed or timed out
+        assert_eq!(exit_action(true, Some(0), true, &finalizing), ExitAction::Proceed);
+        assert_eq!(exit_action(false, Some(0), true, &finalizing), ExitAction::Proceed);
+    }
+
+    #[test]
+    fn exit_without_a_recording_and_restart_are_not_held_back() {
+        let finalizing = AtomicBool::new(false);
+        assert_eq!(exit_action(false, None, false, &finalizing), ExitAction::Proceed);
+        let restart = Some(tauri::RESTART_EXIT_CODE);
+        assert_eq!(exit_action(true, restart, false, &finalizing), ExitAction::Proceed);
+        assert!(!finalizing.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn finalizing_is_bounded_even_when_it_hangs_blocks_or_panics() {
+        assert!(finish_within(Duration::from_secs(5), async {}).await);
+        let limit = Duration::from_millis(50);
+        assert!(!finish_within(limit, std::future::pending()).await);
+        let blocking = async { std::thread::sleep(Duration::from_secs(1)) };
+        let started = std::time::Instant::now();
+        assert!(!finish_within(limit, blocking).await);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert!(!finish_within(Duration::from_secs(5), async { panic!("expected") }).await);
     }
 }
