@@ -4,7 +4,8 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
-import { resolveOnboardingSummaryModelStatus } from '@/lib/onboarding-summary-model';
+import { resolveOnboardingSummaryModelStatus, shouldDownloadSummaryModel } from '@/lib/onboarding-summary-model';
+import { BuiltInAIAPI } from '@/lib/builtin-ai';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
@@ -41,6 +42,7 @@ interface OnboardingContextType {
   parakeetProgress: number;
   parakeetProgressInfo: ParakeetProgressInfo;
   summaryModelDownloaded: boolean;
+  summaryDownloadSkipped: boolean;
   summaryModelProgress: number;
   summaryModelProgressInfo: SummaryModelProgressInfo;
   selectedSummaryModel: string;
@@ -61,6 +63,7 @@ interface OnboardingContextType {
   setDatabaseExists: (value: boolean) => void;
   setPermissionStatus: (permission: keyof OnboardingPermissions, status: PermissionStatus) => void;
   setPermissionsSkipped: (skipped: boolean) => void;
+  skipSummaryDownload: () => void;
   completeOnboarding: () => Promise<void>;
   startBackgroundDownloads: (options: StartBackgroundDownloadsOptions) => Promise<void>;
   retryParakeetDownload: () => Promise<void>;
@@ -86,6 +89,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     speedMbps: 0,
   });
   const [summaryModelDownloaded, setSummaryModelDownloaded] = useState(false);
+  const [summaryDownloadSkipped, setSummaryDownloadSkipped] = useState(false);
   const [summaryModelProgress, setSummaryModelProgress] = useState(0);
   const [summaryModelProgressInfo, setSummaryModelProgressInfo] = useState<SummaryModelProgressInfo>({
     percent: 0,
@@ -490,7 +494,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         refresh: true,
       });
       setSummaryModelDownloaded(selectedModelReady);
-      if (!selectedModelReady) {
+      if (shouldDownloadSummaryModel({ skipped: summaryDownloadSkipped, ready: selectedModelReady, model: modelToSave })) {
         requestSummaryModelDownload(modelToSave);
       }
 
@@ -510,6 +514,16 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
+  // User opted out of the built-in summary model: stop any running download and never start one.
+  const skipSummaryDownload = () => {
+    setSummaryDownloadSkipped(true);
+    if (selectedSummaryModel) {
+      BuiltInAIAPI.cancelDownload(selectedSummaryModel).catch(() => {
+        // Nothing to cancel if the download had not started.
+      });
+    }
+  };
+
   // Start background downloads for models.
   const startBackgroundDownloads = async ({
     includeParakeet,
@@ -524,7 +538,11 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
 
     try {
       const shouldStartParakeet = includeParakeet && !parakeetDownloaded;
-      const shouldStartSummary = includeSummary && !summaryModelDownloaded && !!summaryModel;
+      const shouldStartSummary = includeSummary && shouldDownloadSummaryModel({
+        skipped: summaryDownloadSkipped,
+        ready: summaryModelDownloaded,
+        model: summaryModel ?? '',
+      });
 
       if (!shouldStartParakeet && !shouldStartSummary) {
         if (includeSummary && !summaryModelDownloaded && !summaryModel) {
@@ -616,6 +634,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         parakeetProgress,
         parakeetProgressInfo,
         summaryModelDownloaded,
+        summaryDownloadSkipped,
         summaryModelProgress,
         summaryModelProgressInfo,
         selectedSummaryModel,
@@ -633,6 +652,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         setDatabaseExists,
         setPermissionStatus,
         setPermissionsSkipped,
+        skipSummaryDownload,
         completeOnboarding,
         startBackgroundDownloads,
         retryParakeetDownload,

@@ -12,7 +12,7 @@ import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
-type DownloadStatus = 'waiting' | 'downloading' | 'completed' | 'cancelled' | 'error';
+type DownloadStatus = 'waiting' | 'downloading' | 'completed' | 'cancelled' | 'error' | 'skipped';
 
 interface DownloadState {
   status: DownloadStatus;
@@ -32,6 +32,8 @@ export function DownloadProgressStep() {
     setParakeetDownloaded,
     summaryModelDownloaded,
     setSummaryModelDownloaded,
+    summaryDownloadSkipped,
+    skipSummaryDownload,
     startBackgroundDownloads,
     completeOnboarding,
   } = useOnboarding();
@@ -47,7 +49,7 @@ export function DownloadProgressStep() {
   });
 
   const [summaryState, setSummaryState] = useState<DownloadState>({
-    status: summaryModelDownloaded ? 'completed' : 'waiting',
+    status: summaryModelDownloaded ? 'completed' : summaryDownloadSkipped ? 'skipped' : 'waiting',
     progress: summaryModelDownloaded ? 100 : 0,
     downloadedMb: 0,
     totalMb: 0,
@@ -188,7 +190,7 @@ export function DownloadProgressStep() {
   // Start the selected summary model only after the backend recommendation is known.
   useEffect(() => {
     if (summaryDownloadStartedRef.current) return;
-    if (!selectedSummaryModel) return;
+    if (!selectedSummaryModel || summaryDownloadSkipped) return;
     summaryDownloadStartedRef.current = true;
 
     startSummaryDownload();
@@ -271,7 +273,7 @@ export function DownloadProgressStep() {
       error?: string;
     }>('builtin-ai-download-progress', (event) => {
       const { model, progress, downloaded_mb, total_mb, speed_mbps, status, error } = event.payload;
-      if (selectedSummaryModel && model === selectedSummaryModel) {
+      if (selectedSummaryModel && model === selectedSummaryModel && !summaryDownloadSkipped) {
         setSummaryState((prev) => ({
           ...prev,
           status: status === 'completed'
@@ -295,7 +297,7 @@ export function DownloadProgressStep() {
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [selectedSummaryModel]);
+  }, [selectedSummaryModel, summaryDownloadSkipped]);
 
   useEffect(() => {
     const modelForSize = selectedSummaryModel || recommendedSummaryModel;
@@ -337,6 +339,11 @@ export function DownloadProgressStep() {
     }
   };
 
+  const handleSkipSummary = () => {
+    skipSummaryDownload();
+    setSummaryState((prev) => ({ ...prev, status: 'skipped', error: undefined }));
+  };
+
   const handleContinue = async () => {
     // Verify actual model availability (catches state drift)
     try {
@@ -366,7 +373,7 @@ export function DownloadProgressStep() {
 
     // Check if downloads are complete for toast notification
     const downloadsComplete = parakeetState.status === 'completed' &&
-      summaryState.status === 'completed';
+      (summaryState.status === 'completed' || summaryState.status === 'skipped');
 
     // Show toast if downloads still in progress
     if (!downloadsComplete) {
@@ -434,6 +441,9 @@ export function DownloadProgressStep() {
           )}
           {state.status === 'cancelled' && (
             <span className="text-sm text-gray-500">Cancelled</span>
+          )}
+          {state.status === 'skipped' && (
+            <span className="text-sm text-gray-500">Skipped</span>
           )}
         </div>
       </div>
@@ -512,11 +522,24 @@ export function DownloadProgressStep() {
             getSummaryModelSizeLabel(selectedSummaryModel || recommendedSummaryModel),
             'MiB'
           )}
+
+          {summaryState.status === 'skipped' ? (
+            <p className="text-xs text-gray-500 text-center">
+              Summaries will need a model or provider configured in Settings.
+            </p>
+          ) : summaryState.status !== 'completed' && (
+            <button
+              onClick={handleSkipSummary}
+              className="w-full text-sm text-gray-600 underline hover:text-gray-900"
+            >
+              Skip, I'll use my own provider
+            </button>
+          )}
         </div>
 
         {/* Info Message - Only show when Parakeet is downloaded */}
         <AnimatePresence>
-          {parakeetDownloaded && !summaryModelDownloaded && (
+          {parakeetDownloaded && !summaryModelDownloaded && !summaryDownloadSkipped && (
             <motion.div
               initial={{ opacity: 0, y: -10 }}
               animate={{ opacity: 1, y: 0 }}
