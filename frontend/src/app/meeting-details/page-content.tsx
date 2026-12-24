@@ -187,6 +187,7 @@ export default function PageContent({
               customPrompt={customPrompt}
               onPromptChange={setCustomPrompt}
               onCopyTranscript={copyOperations.handleCopyTranscript}
+              onSaveTranscript={copyOperations.handleSaveTranscript}
               onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
               isRecording={isRecording}
               disableAutoScroll={true}

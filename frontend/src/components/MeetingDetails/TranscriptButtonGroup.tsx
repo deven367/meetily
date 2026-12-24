@@ -3,7 +3,7 @@
 import { useState, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
-import { Copy, FolderOpen, RefreshCw } from 'lucide-react';
+import { Copy, FolderOpen, RefreshCw, Save } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { RetranscribeDialog } from './RetranscribeDialog';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -12,6 +12,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 interface TranscriptButtonGroupProps {
   transcriptCount: number;
   onCopyTranscript: () => void;
+  onSaveTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
   meetingId?: string;
   meetingFolderPath?: string | null;
@@ -22,6 +23,7 @@ interface TranscriptButtonGroupProps {
 export function TranscriptButtonGroup({
   transcriptCount,
   onCopyTranscript,
+  onSaveTranscript,
   onOpenMeetingFolder,
   meetingId,
   meetingFolderPath,
@@ -53,6 +55,21 @@ export function TranscriptButtonGroup({
         >
           <Copy />
           <span className="hidden @[22rem]:inline">Copy</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="sm"
+          className="px-2 @[22rem]:px-3"
+          onClick={() => {
+            Analytics.trackButtonClick('save_transcript', 'meeting_details');
+            onSaveTranscript();
+          }}
+          disabled={transcriptCount === 0}
+          title={transcriptCount === 0 ? 'No transcript available' : 'Save Transcript'}
+        >
+          <Save />
+          <span className="hidden @[22rem]:inline">Save</span>
         </Button>
 
         <Button

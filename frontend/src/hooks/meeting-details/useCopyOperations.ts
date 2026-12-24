@@ -4,6 +4,7 @@ import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummary
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
+import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
 
 interface UseCopyOperationsProps {
@@ -57,8 +58,8 @@ export function useCopyOperations({
     }
   }, []);
 
-  // Copy transcript to clipboard
-  const handleCopyTranscript = useCallback(async () => {
+  // Build the transcript text shared by Copy and Save
+  const buildTranscriptText = useCallback(async () => {
     // CHANGE: Fetch ALL transcripts from database, not from pagination state
     console.log('📊 Fetching all transcripts for copying...');
     const allTranscripts = await fetchAllTranscripts(meeting.id);
@@ -67,10 +68,10 @@ export function useCopyOperations({
       const error_msg = 'No transcripts available to copy';
       console.log(error_msg);
       toast.error(error_msg);
-      return;
+      return null;
     }
 
-    console.log(`✅ Copying ${allTranscripts.length} transcripts to clipboard`);
+    console.log(`✅ Prepared ${allTranscripts.length} transcripts`);
 
     // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
     const formatTime = (seconds: number | undefined, fallbackTimestamp: string): string => {
@@ -90,7 +91,16 @@ export function useCopyOperations({
       .map(t => `${formatTime(t.audio_start_time, t.timestamp)} ${t.text}  `)
       .join('\n');
 
-    await navigator.clipboard.writeText(header + date + fullTranscript);
+    return { allTranscripts, text: header + date + fullTranscript };
+  }, [meeting, meetingTitle, fetchAllTranscripts]);
+
+  // Copy transcript to clipboard
+  const handleCopyTranscript = useCallback(async () => {
+    const built = await buildTranscriptText();
+    if (!built) return;
+    const { allTranscripts, text } = built;
+
+    await navigator.clipboard.writeText(text);
     toast.success("Transcript copied to clipboard");
 
     // Track copy analytics
@@ -103,7 +113,33 @@ export function useCopyOperations({
       transcript_length: allTranscripts.length.toString(),
       word_count: wordCount.toString()
     });
-  }, [meeting, meetingTitle, fetchAllTranscripts]);
+  }, [meeting, buildTranscriptText]);
+
+  // Save transcript to a file chosen in the native save dialog
+  const handleSaveTranscript = useCallback(async () => {
+    const built = await buildTranscriptText();
+    if (!built) return;
+
+    try {
+      // The dialog plugin is registered natively; call its command directly (no JS package installed)
+      const path = await invokeTauri<string | null>('plugin:dialog|save', {
+        options: {
+          defaultPath: `${(meetingTitle ?? meeting.title ?? 'transcript').replace(/[\\/:*?"<>|]/g, '-')}.txt`,
+          filters: [
+            { name: 'Text', extensions: ['txt'] },
+            { name: 'Markdown', extensions: ['md'] },
+          ],
+        },
+      });
+      if (!path) return; // cancelled
+
+      await writeTextFile(path, built.text);
+      toast.success("Transcript saved");
+    } catch (error) {
+      console.error('❌ Failed to save transcript:', error);
+      toast.error("Failed to save transcript", { description: String(error) });
+    }
+  }, [meeting, meetingTitle, buildTranscriptText]);
 
   // Copy summary to clipboard
   const handleCopySummary = useCallback(async () => {
@@ -196,6 +232,7 @@ export function useCopyOperations({
 
   return {
     handleCopyTranscript,
+    handleSaveTranscript,
     handleCopySummary,
   };
 }
