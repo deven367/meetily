@@ -164,8 +164,10 @@ Transcribe meetings entirely on your device using **Whisper** or **Parakeet** mo
 
 By default, transcription runs fully on your device. If you'd rather use cloud speech models, pick **OpenAI** or **OpenRouter** in the transcript settings:
 
-- **OpenAI:** `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`
-- **OpenRouter:** `openai/whisper-1`, `openai/whisper-large-v3`, `openai/gpt-4o-transcribe`
+- **OpenAI:** the transcription models your API key can use (for example `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`)
+- **OpenRouter:** every model in OpenRouter's speech-to-text catalog (for example `openai/whisper-1`, `openai/whisper-large-v3`, `openai/gpt-4o-transcribe`)
+
+The model list loads automatically once a provider is selected and a key is entered. If it cannot be loaded, the examples above are offered as defaults.
 
 API keys are stored locally only (with a lock control), work for both live recording (audio is uploaded in chunks) and re-transcribing saved meetings, and requests retry automatically on transient network failures.
 

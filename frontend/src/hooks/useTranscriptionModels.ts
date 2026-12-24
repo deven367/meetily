@@ -19,6 +19,20 @@ interface TranscriptModelConfig {
   model?: string;
 }
 
+/** Fallback cloud transcription models, used when the live list cannot be fetched. */
+export const STATIC_CLOUD_MODELS: Record<'openai' | 'openrouter', string[]> = {
+  openai: ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'whisper-1'],
+  openrouter: ['openai/whisper-1', 'openai/whisper-large-v3', 'openai/gpt-4o-transcribe'],
+};
+
+/** Fetch a cloud provider's transcription models. A null key makes the backend use the saved key. */
+export function fetchCloudTranscriptionModels(
+  provider: 'openai' | 'openrouter',
+  apiKey: string | null
+): Promise<string[]> {
+  return invoke<string[]>('api_get_cloud_transcription_models', { provider, apiKey });
+}
+
 /**
  * Custom hook for fetching and managing transcription models (Whisper and Parakeet).
  *
@@ -76,16 +90,31 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     } catch (err) {
       console.error('Failed to fetch Parakeet models:', err);
     }
-    // Cloud models (OpenAI / OpenRouter) — static lists, no local download
-    const cloudModels: ModelOption[] = [
-      { provider: 'openai', name: 'gpt-4o-transcribe', displayName: '☁️ OpenAI: gpt-4o-transcribe', size_mb: 0 },
-      { provider: 'openai', name: 'gpt-4o-mini-transcribe', displayName: '☁️ OpenAI: gpt-4o-mini-transcribe', size_mb: 0 },
-      { provider: 'openai', name: 'whisper-1', displayName: '☁️ OpenAI: whisper-1', size_mb: 0 },
-      { provider: 'openrouter', name: 'openai/whisper-1', displayName: '☁️ OpenRouter: openai/whisper-1', size_mb: 0 },
-      { provider: 'openrouter', name: 'openai/whisper-large-v3', displayName: '☁️ OpenRouter: openai/whisper-large-v3', size_mb: 0 },
-      { provider: 'openrouter', name: 'openai/gpt-4o-transcribe', displayName: '☁️ OpenRouter: openai/gpt-4o-transcribe', size_mb: 0 },
-    ];
-    allModels.push(...cloudModels);
+    // Cloud models (OpenAI / OpenRouter): fetched live, static list as fallback
+    const cloudLabels = { openai: 'OpenAI', openrouter: 'OpenRouter' } as const;
+    const cloudProviders = ['openai', 'openrouter'] as const;
+    const cloudModels = await Promise.all(
+      cloudProviders.map(async (provider): Promise<ModelOption[]> => {
+        let names: string[] = [];
+        try {
+          names = await fetchCloudTranscriptionModels(provider, null);
+        } catch (err) {
+          console.error(`Failed to fetch ${cloudLabels[provider]} transcription models:`, err);
+        }
+        if (names.length === 0) names = STATIC_CLOUD_MODELS[provider];
+        const configured = transcriptModelConfig?.model;
+        if (transcriptModelConfig?.provider === provider && configured && !names.includes(configured)) {
+          names = [...names, configured];
+        }
+        return names.map((name) => ({
+          provider,
+          name,
+          displayName: `☁️ ${cloudLabels[provider]}: ${name}`,
+          size_mb: 0,
+        }));
+      })
+    );
+    allModels.push(...cloudModels.flat());
 
     setAvailableModels(allModels);
 
