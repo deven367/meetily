@@ -95,12 +95,10 @@ export function ImportAudioDialog({
   } = useTranscriptionModels(transcriptModelConfig);
 
   const handleImportComplete = useCallback((result: ImportResult) => {
-    if (result.segments_count === 0) {
-      toast.warning('Import complete, but no speech was detected', {
-        id: 'import-warning',
-        description: 'Try a different transcription model or language, then retranscribe the meeting.',
-      });
-    } else {
+    // An import with no segments always gets a specific `import-warning` from the
+    // native side (no speech, or speech that produced no text); a second toast here
+    // would replace it with a less accurate one.
+    if (result.segments_count > 0) {
       toast.success(`Import complete! ${result.segments_count} segments created.`);
     }
 

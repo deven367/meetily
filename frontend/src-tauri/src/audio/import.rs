@@ -102,6 +102,22 @@ pub struct ImportWarning {
     pub details: Option<String>,
 }
 
+/// Warning for speech that VAD found but the engine returned no text for.
+/// Kept apart from the "no speech detected" warning, which has different advice.
+fn untranscribed_speech_warning(vad_segments: usize, transcribed: usize) -> Option<ImportWarning> {
+    if vad_segments == 0 || transcribed > 0 {
+        return None;
+    }
+    Some(ImportWarning {
+        warning: "Speech was detected but could not be transcribed".to_string(),
+        details: Some(
+            "The file was imported, but the transcription model returned no text. \
+             Try a different model or language, then retranscribe the meeting."
+                .to_string(),
+        ),
+    })
+}
+
 /// Response when import is started
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportStarted {
@@ -622,6 +638,11 @@ async fn run_import<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
+    if let Some(warning) = untranscribed_speech_warning(total_segments, transcribed_count) {
+        warn!("VAD found {} speech segments but none produced text", total_segments);
+        let _ = app.emit("import-warning", warning);
+    }
+
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&meeting_folder);
@@ -1015,6 +1036,14 @@ mod tests {
         assert!(AUDIO_EXTENSIONS.contains(&"wav"));
         assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
         assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
+    }
+
+    #[test]
+    fn untranscribed_speech_warns_only_when_speech_found_and_no_text() {
+        let warning = untranscribed_speech_warning(3, 0).expect("speech without text warns");
+        assert!(warning.warning.contains("could not be transcribed"));
+        assert!(untranscribed_speech_warning(0, 0).is_none(), "no speech has its own warning");
+        assert!(untranscribed_speech_warning(3, 1).is_none());
     }
 
     #[test]
