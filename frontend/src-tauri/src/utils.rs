@@ -53,6 +53,7 @@ pub(crate) fn bounded_log_line(arguments: std::fmt::Arguments<'_>) -> String {
     line.finish()
 }
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn log_snippet(value: &str, max_chars: usize) -> String {
     use std::fmt::Write;
 

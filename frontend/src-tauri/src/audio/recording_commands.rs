@@ -356,10 +356,12 @@ async fn linux_default_device(microphone: bool) -> Result<AudioDevice> {
     linux_device_query(move || if microphone { default_input_device() } else { default_output_device() }).await
 }
 
+#[cfg(not(target_os = "linux"))]
 fn resolve_system_or_default(requested_id: Option<&str>) -> Option<Arc<super::AudioDevice>> {
     choose_system(requested_id, default_output_device).map(Arc::new)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn choose_system(
     requested_id: Option<&str>,
     default_device: impl FnOnce() -> Result<super::AudioDevice>,
