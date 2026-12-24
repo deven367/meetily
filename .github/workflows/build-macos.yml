@@ -238,5 +238,5 @@ jobs:
           echo "</details>" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "⚠️ This build is unsigned (no Apple Developer certificate configured)." >> $GITHUB_STEP_SUMMARY
-          echo "On first launch, users must bypass Gatekeeper: right-click the app → Open → Open." >> $GITHUB_STEP_SUMMARY
+          echo "On first launch macOS blocks the app. Allow it in System Settings → Privacy & Security → Open Anyway." >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
