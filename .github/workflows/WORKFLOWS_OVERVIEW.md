@@ -132,4 +132,4 @@ Standalone (don't use build.yml):
 
 **None.** Builds are unsigned. The Tauri updater key (`TAURI_SIGNING_PRIVATE_KEY`) from the upstream repository is not required: `createUpdaterArtifacts` is disabled in `tauri.conf.json`, so no `.sig` files are produced and automatic updates are not available in these builds.
 
-**User note:** Unsigned apps require a Gatekeeper bypass on first launch (right-click the app → Open → Open).
+**User note:** macOS blocks unsigned apps on first launch. Allow the app in System Settings → Privacy & Security → Open Anyway. Right-click → Open no longer bypasses the block on macOS 15 and later.
