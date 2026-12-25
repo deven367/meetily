@@ -133,6 +133,9 @@ fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     IS_RECORDING.store(true, Ordering::SeqCst);
     *MEETING_ID.lock().unwrap() = Some(format!("meeting-{}", uuid::Uuid::new_v4()));
+    // ponytail: a stopped meeting whose frontend save is still on its way is no longer saved by
+    // a quit (its save still arrives, else recovery offers it); a list if starts get that quick
+    crate::api::api::set_unsaved_meeting(None);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
 }
@@ -1154,9 +1157,18 @@ async fn stop_recording_for_session<R: Runtime>(
         }
 
         // Quitting: the frontend may not get to save this meeting, so save it here, before
-        // the recording flag clears and lets the quit go on
+        // the recording flag clears and lets the quit go on. Otherwise the frontend saves it in
+        // a few seconds, and a quit before then saves it from here (segments are final: the
+        // transcript listener is gone).
         if exit_deadline().is_some() {
             save_for_exit(Some(&mut manager), &app, &mut audio_saved, &mut audio_error, &mut meeting_saved).await;
+        } else {
+            crate::api::api::set_unsaved_meeting(Some(crate::api::api::UnsavedMeeting {
+                meeting_id: meeting_id(),
+                title: meeting_name.clone().unwrap_or_else(|| "New Meeting".to_string()),
+                segments: manager.get_transcript_segments(),
+                folder: meeting_folder.as_ref().map(|p| p.to_string_lossy().to_string()),
+            }));
         }
 
         (meeting_folder, meeting_name)
