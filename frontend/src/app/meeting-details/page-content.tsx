@@ -4,7 +4,6 @@ import { motion } from 'framer-motion';
 import { MeetingSummary, SummaryProcessResponse } from '@/types';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import Analytics from '@/lib/analytics';
-import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
@@ -71,7 +70,7 @@ export default function PageContent({
   const { serverAddress } = useSidebar();
 
   // Get model config from ConfigContext
-  const { modelConfig, setModelConfig, isModelConfigLoading } = useConfig();
+  const { modelConfig: globalModelConfig, isModelConfigLoading } = useConfig();
 
   // Custom hooks
   const meetingData = useMeetingData({ meeting, summaryData, onMeetingUpdated });
@@ -93,28 +92,11 @@ export default function PageContent({
     }
   };
 
-  // Save model config to backend database and sync via event
-  const handleSaveModelConfig = async (config?: ModelConfig) => {
-    if (!config) return;
-    try {
-      await invoke('api_save_model_config', {
-        provider: config.provider,
-        model: config.model,
-        whisperModel: config.whisperModel,
-        apiKey: config.apiKey ?? null,
-        ollamaEndpoint: config.ollamaEndpoint ?? null,
-      });
-
-      // Emit event so ConfigContext and other listeners stay in sync
-      const { emit } = await import('@tauri-apps/api/event');
-      await emit('model-config-updated', config);
-
-      toast.success('Model settings saved successfully');
-    } catch (error) {
-      console.error('Failed to save model config:', error);
-      toast.error('Failed to save model settings');
-    }
-  };
+  // Model picked in this screen's AI Model dialog; applies to this screen only, never saved globally
+  const [meetingModelConfig, setMeetingModelConfig] = useState<ModelConfig | null>(null);
+  const modelConfig = meetingModelConfig ?? globalModelConfig;
+  const setModelConfig = (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) =>
+    setMeetingModelConfig(prev => typeof config === 'function' ? config(prev ?? globalModelConfig) : config);
 
   const summaryGeneration = useSummaryGeneration({
     initialSummary,
@@ -205,6 +187,7 @@ export default function PageContent({
               customPrompt={customPrompt}
               onPromptChange={setCustomPrompt}
               onCopyTranscript={copyOperations.handleCopyTranscript}
+              onSaveTranscript={copyOperations.handleSaveTranscript}
               onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
               isRecording={isRecording}
               disableAutoScroll={true}
@@ -234,7 +217,7 @@ export default function PageContent({
               transcripts={meetingData.transcripts}
               modelConfig={modelConfig}
               setModelConfig={setModelConfig}
-              onSaveModelConfig={handleSaveModelConfig}
+              onSaveModelConfig={async () => { toast.success('Model set for this meeting'); }}
               onGenerateSummary={summaryGeneration.handleGenerateSummary}
               onStopGeneration={summaryGeneration.handleStopGeneration}
               customPrompt={customPrompt}

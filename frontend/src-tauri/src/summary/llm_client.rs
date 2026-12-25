@@ -212,6 +212,21 @@ impl ChatResponse {
     }
 }
 
+/// Newer OpenAI-compatible models (Azure gpt-5.x, o-series) answer 400 to a
+/// request carrying `max_tokens` and ask for `max_completion_tokens` instead.
+pub(crate) fn rejects_max_tokens(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && body.to_ascii_lowercase().contains("max_tokens")
+}
+
+/// Copy of `body` with `max_tokens` renamed to `max_completion_tokens`, or
+/// `None` when the body carries no `max_tokens`.
+pub(crate) fn with_max_completion_tokens(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut retry = body.clone();
+    let tokens = retry.as_object_mut()?.remove("max_tokens")?;
+    retry["max_completion_tokens"] = tokens;
+    Some(retry)
+}
+
 pub(crate) fn ollama_rejects_reasoning_effort(status: reqwest::StatusCode, body: &str) -> bool {
     if !matches!(status.as_u16(), 400 | 422) {
         return false;
@@ -457,20 +472,29 @@ pub(crate) async fn generate_summary(
         let error_body = await_or_cancel(response.text(), cancellation_token)
             .await?
             .unwrap_or_else(|error| format!("Failed to read LLM error response body: {error}"));
-        if provider != &LLMProvider::Ollama || !ollama_rejects_reasoning_effort(status, &error_body) {
+        let retry_body = if provider == &LLMProvider::Ollama
+            && ollama_rejects_reasoning_effort(status, &error_body)
+        {
+            warn!("Ollama rejected reasoning_effort; retrying once without it");
+            let mut retry_body = request_body;
+            retry_body
+                .as_object_mut()
+                .ok_or_else(|| "Failed to prepare Ollama compatibility retry".to_string())?
+                .remove("reasoning_effort");
+            Some(retry_body)
+        } else if provider == &LLMProvider::CustomOpenAI && rejects_max_tokens(status, &error_body) {
+            warn!("Custom endpoint rejected max_tokens; retrying once with max_completion_tokens");
+            with_max_completion_tokens(&request_body)
+        } else {
+            None
+        };
+        let Some(retry_body) = retry_body else {
             warn!("{}", llm_http_failure_log_message(provider, status, error_body.len()));
             return Err(format!(
                 "LLM API request failed with status {}: {}",
                 status, error_body
             ));
-        }
-
-        warn!("Ollama rejected reasoning_effort; retrying once without it");
-        let mut retry_body = request_body;
-        retry_body
-            .as_object_mut()
-            .ok_or_else(|| "Failed to prepare Ollama compatibility retry".to_string())?
-            .remove("reasoning_effort");
+        };
         let retry_future = client
             .post(api_url)
             .headers(headers)
@@ -657,6 +681,32 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":"think value \"none\" is not supported"}"#,
         ));
+    }
+
+    #[test]
+    fn max_tokens_rejection_requires_400_naming_max_tokens() {
+        let azure = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#;
+        assert!(rejects_max_tokens(reqwest::StatusCode::BAD_REQUEST, azure));
+        assert!(!rejects_max_tokens(reqwest::StatusCode::BAD_REQUEST, r#"{"error":{"message":"invalid model"}}"#));
+        assert!(!rejects_max_tokens(reqwest::StatusCode::UNAUTHORIZED, azure));
+        assert!(!rejects_max_tokens(reqwest::StatusCode::INTERNAL_SERVER_ERROR, azure));
+    }
+
+    #[test]
+    fn max_completion_tokens_retry_renames_only_that_field() {
+        let body = build_openai_compat_chat_body(
+            &LLMProvider::CustomOpenAI, "model", "sys", "user", Some(12), Some(0.3), None,
+        );
+        let retry = with_max_completion_tokens(&body).unwrap();
+        assert!(retry.get("max_tokens").is_none());
+        assert_eq!(retry["max_completion_tokens"], 12);
+        assert_eq!(retry["model"], body["model"]);
+        assert_eq!(retry["messages"], body["messages"]);
+        assert_eq!(retry["temperature"], body["temperature"]);
+        let no_limit = build_openai_compat_chat_body(
+            &LLMProvider::CustomOpenAI, "model", "sys", "user", None, None, None,
+        );
+        assert!(with_max_completion_tokens(&no_limit).is_none());
     }
 
     #[tokio::test]

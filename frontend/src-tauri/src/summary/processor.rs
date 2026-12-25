@@ -226,6 +226,31 @@ fn build_combine_summary_user_prompt(combined_text: &str) -> String {
         "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
+/// User prompt for the final report. `meeting_start` is when the meeting was saved
+/// (the end of a recording, or the import time of an imported file), so the prompt
+/// lets the transcript overrule it.
+fn build_final_report_user_prompt(
+    content: &str,
+    custom_prompt: &str,
+    meeting_title: &str,
+    meeting_start: Option<&str>,
+) -> String {
+    let mut prompt = String::new();
+    if let Some(start) = meeting_start {
+        prompt.push_str(&format!(
+            "<meeting_metadata>\nSaved on (local time): {start}\nTitle: {}\n</meeting_metadata>\nUse <meeting_metadata> for the meeting date unless the transcript states a different one; do not invent other metadata.\n\n",
+            meeting_title.trim()
+        ));
+    }
+    prompt.push_str(&format!("<transcript_chunks>\n{content}\n</transcript_chunks>\n"));
+    if !custom_prompt.is_empty() {
+        prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
+        prompt.push_str(custom_prompt);
+        prompt.push_str("\n</user_context>");
+    }
+    prompt
+}
+
 fn build_final_report_system_prompt(
     section_instructions: &str,
     clean_template_markdown: &str,
@@ -381,6 +406,8 @@ pub(crate) async fn generate_meeting_summary(
     summary_language: Option<&str>,
     detected_transcript_language: Option<&str>,
     cached_english: Option<&str>,
+    meeting_title: &str,
+    meeting_start: Option<&str>,
 ) -> Result<GeneratedMeetingSummary, String> {
     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Err("Summary generation was cancelled".to_string());
@@ -493,13 +520,12 @@ pub(crate) async fn generate_meeting_summary(
                 &template.to_section_instructions(),
                 &template.to_markdown_structure(),
             );
-            let mut final_user_prompt =
-                format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
-            if !custom_prompt.is_empty() {
-                final_user_prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
-                final_user_prompt.push_str(custom_prompt);
-                final_user_prompt.push_str("\n</user_context>");
-            }
+            let final_user_prompt = build_final_report_user_prompt(
+                &content_to_summarize,
+                custom_prompt,
+                meeting_title,
+                meeting_start,
+            );
             let completion = generate_summary(
                 client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
                 ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
@@ -742,6 +768,19 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("<summaries>"));
+    }
+
+    #[test]
+    fn final_user_prompt_carries_meeting_metadata_only_with_a_date() {
+        let plain = build_final_report_user_prompt("hello world", "", "Standup", None);
+        assert_eq!(plain, "<transcript_chunks>\nhello world\n</transcript_chunks>\n");
+
+        let with_date =
+            build_final_report_user_prompt("hello world", "ctx", " Standup ", Some("2026-03-05 14:30"));
+        assert!(with_date.starts_with("<meeting_metadata>\nSaved on (local time): 2026-03-05 14:30\nTitle: Standup\n</meeting_metadata>"));
+        assert!(with_date.contains("do not invent other metadata"));
+        assert!(with_date.contains("<transcript_chunks>\nhello world\n</transcript_chunks>\n"));
+        assert!(with_date.ends_with("<user_context>\nctx\n</user_context>"));
     }
 
     #[test]
