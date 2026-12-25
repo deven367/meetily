@@ -117,10 +117,11 @@ Known behavior matrix (user-verified, 2026-08-31):
 
 ## Current state (2026-12-24, late)
 
-- `main` is upstream v0.5.1 plus the fork, through PR #47. Everything below is verified by
+- `main` is upstream v0.5.1 plus the fork, through PR #49. Everything below is verified by
   unit tests, type checks and the macOS CI build only: **nothing merged on 2026-12-24 has
-  been tried in the running app.** Test counts on `main` after #47: 424 on Linux, 361 on
-  macOS (the Linux count includes Linux-only tests).
+  been tried in the running app.** Test counts on `main` after #49: 426 on Linux, 363 on
+  macOS (the Linux count includes Linux-only tests). A manual checklist is at the end of
+  this section.
 - Merged 2026-12-24 (numbers after "upstream" are upstream issues):
   - #35 CI speed, #36 audio lifecycle (drift, pause flush, quit, zombies, decoder RAM),
     #37 updater endpoint, stop recovery, Urdu, summary timeout. See the README list.
@@ -144,6 +145,10 @@ Known behavior matrix (user-verified, 2026-08-31):
     from start (`recording-started` and `recording-stopped` carry `meeting_id`,
     `api_save_transcript` takes an optional `meetingId`), and a save under an id that
     already has a row returns that meeting.
+  - #49 no start while the previous recording is being saved (one predicate,
+    `isFinishingRecording`; the tray asks the page before reloading and the page calls
+    the new `refresh_tray_menu` command when it refuses); `transcript_incomplete` on
+    `recording-stopped` when the end of the transcript was lost (775).
 - **Audit of #36/#37 (2026-12-24)** found that quitting during a recording never wrote
   the meeting row, that a Dock quit could exit before the audio was written, and that a
   failed stop could leave the app stuck. #44 and #47 fix these.
@@ -154,15 +159,21 @@ Known behavior matrix (user-verified, 2026-08-31):
   two were fixed before merging.
 - **Draft, needs a look in a real menu bar: PR #45** (upstream 421, monochrome template
   tray icon). DMG from run 51693508660.
+- **Manual checklist for the next DMG** (riskiest first): quit during a recording, then
+  relaunch (meeting listed once, audio plays, no recovery prompt); Stop then quit within
+  a few seconds (same); 30 s of speech without a pause (a segment after about 20 s, no
+  repeated or missing words at the cut); pause and resume mid-sentence (timestamps still
+  match the audio); recording bars follow the voice and system audio; per-meeting model
+  leaves the Settings default alone; Save next to Copy writes the transcript; an import
+  with no speech warns; Start is disabled for a few seconds after Stop, also from the tray.
 
 ## Open items
 
 |Item|What|Note|
 |---|---|---|
 |Upstream 518|Deleting a meeting leaves its files on disk|Destructive: needs a path guard (only inside the recordings root) and a confirmation. Ask before building.|
-|Upstream 775|A lost final segment is reported as a clean stop|`audio/pipeline.rs` flush errors are only counted. Medium.|
 |Silero buffer|The VAD library holds the whole open utterance until a pause (about 230 MB per hour of non-stop audio)|Needs a silero-rs fix (`take_until` panics at the next speech end) or a session rollover.|
-|Stop then start within 4.5 s|The first recording's frontend save uses the transcript state the second start already cleared|Older than this fork's changes; the save should snapshot transcripts at stop.|
+|Stuck "stopping" status|A stop that fails after its first progress event without emitting `recording-stopped` leaves starting blocked until restart|Failure inside a failure; needs a reset when the backend reports not recording.|
 |Untested wiring|The quit-time saves and the stop save's meeting id have helper tests only|The crate has no Tauri test harness; needs one or a manual checklist.|
 |Mixer|Gaps of 500 ms or less leave a mic/system offset of up to 500 ms; a late burst pads both streams|Minor; needs capture timestamps to fix properly.|
 |Onboarding|The "skip summary model" choice is not persisted across an app restart mid-onboarding|Minor.|
