@@ -25,8 +25,9 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     // Use a dedicated monochrome tray icon instead of the full-color app icon.
     // On macOS, template images are automatically styled by the system to match
     // the menu bar appearance (dark/light mode), preventing the purple color issue.
-    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray_icon.png"))
-        .expect("Failed to load tray icon");
+    // Raw 44x44 RGBA decoded from icons/tray_icon.png: loading the PNG itself needs
+    // Tauri's `image-png` feature, which adds four crates for one 1 KB file.
+    let tray_icon = tauri::image::Image::new(include_bytes!("../icons/tray_icon.rgba"), 44, 44);
 
     TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
