@@ -104,6 +104,9 @@ pub struct RecordingState {
     // Core recording state
     is_recording: AtomicBool,
     is_paused: AtomicBool,
+    // Set by the pipeline when the end of the transcript was lost (final flush failed or a
+    // segment could not be handed to transcription); read once, by the stop
+    transcript_incomplete: AtomicBool,
 
     // Audio devices
     microphone_device: Mutex<Option<Arc<AudioDevice>>>,
@@ -138,6 +141,7 @@ impl RecordingState {
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            transcript_incomplete: AtomicBool::new(false),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
@@ -330,6 +334,14 @@ impl RecordingState {
         self.last_error.lock().unwrap().clone()
     }
 
+    pub fn mark_transcript_incomplete(&self) {
+        self.transcript_incomplete.store(true, Ordering::Relaxed);
+    }
+
+    pub fn transcript_incomplete(&self) -> bool {
+        self.transcript_incomplete.load(Ordering::Relaxed)
+    }
+
     pub fn has_fatal_error(&self) -> bool {
         if let Some(error) = &*self.last_error.lock().unwrap() {
             !error.is_recoverable() && self.error_count.load(Ordering::SeqCst) > 0
@@ -414,6 +426,7 @@ impl Default for RecordingState {
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            transcript_incomplete: AtomicBool::new(false),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),

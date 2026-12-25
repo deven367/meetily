@@ -1263,6 +1263,7 @@ impl AudioPipeline {
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
+                            self.state.mark_transcript_incomplete();
                         } else {
                             self.chunk_id_counter += 1;
                         }
@@ -1306,6 +1307,7 @@ impl AudioPipeline {
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
+                            self.state.mark_transcript_incomplete();
                         } else {
                             self.chunk_id_counter += 1;
                         }
@@ -1314,7 +1316,10 @@ impl AudioPipeline {
                     }
                 }
             }
-            Err(error) => self.log_stats.record_vad_failure(VadOperation::Flush, &error),
+            Err(error) => {
+                self.log_stats.record_vad_failure(VadOperation::Flush, &error);
+                self.state.mark_transcript_incomplete();
+            }
         }
         Ok(())
     }
@@ -1774,6 +1779,49 @@ mod pipeline_flush_tests {
             recorded.extend(chunk.data);
         }
         assert_eq!(recorded, vec![0.75; 40_000]);
+    }
+
+    /// Stop after 3.1 s of speech that no silence closes, so that only the final flush hands
+    /// the segment to transcription. Returns whether the stop found the transcript incomplete.
+    async fn stop_after_speech(transcription_open: bool) -> bool {
+        let state = RecordingState::new();
+        let (transcription_sender, transcription) = mpsc::unbounded_channel();
+        let mut manager = AudioPipelineManager::new();
+        manager
+            .start(
+                state.clone(), transcription_sender, 0, 48000, None,
+                "mic".into(), InputDeviceKind::Wired, "none".into(), InputDeviceKind::Unknown,
+            )
+            .unwrap();
+        state.start_recording().unwrap();
+        let speech = super::super::vad::tests::generate_sustained_vowel(3.1, 48000);
+        for (index, data) in speech.chunks(480).enumerate() {
+            state
+                .send_audio_chunk(AudioChunk {
+                    data: data.to_vec(),
+                    sample_rate: 48000,
+                    timestamp: (index * 480) as f64 / 48000.0,
+                    chunk_id: index as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+        if !transcription_open {
+            drop(transcription);
+        }
+        state.stop_recording();
+        manager.force_flush_and_stop().await.unwrap();
+        state.transcript_incomplete()
+    }
+
+    #[tokio::test]
+    async fn a_final_segment_that_cannot_reach_transcription_is_reported() {
+        assert!(stop_after_speech(false).await);
+    }
+
+    #[tokio::test]
+    async fn a_normal_final_flush_is_not_reported() {
+        assert!(!stop_after_speech(true).await);
     }
 
     #[tokio::test]

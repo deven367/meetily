@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
+import { useRecordingState, RecordingStatus, notifyStartBlockedWhileSaving } from '@/contexts/RecordingStateContext';
 import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
@@ -64,7 +64,7 @@ export function useRecordingStart(
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive } = useSidebar();
   const { selectedDevices } = useConfig();
-  const { setStatus } = useRecordingState();
+  const { setStatus, isFinishingRecording } = useRecordingState();
 
   const getTranscriptionProvider = useCallback(async (): Promise<string> => {
     try {
@@ -148,6 +148,10 @@ export function useRecordingStart(
 
   // Handle manual recording start (from button click)
   const handleRecordingStart = useCallback(async () => {
+    if (isFinishingRecording) {
+      notifyStartBlockedWhileSaving();
+      return;
+    }
     if (isStartingRef.current) {
       console.log('handleRecordingStart ignored - start already in progress');
       return;
@@ -219,7 +223,7 @@ export function useRecordingStart(
     } finally {
       isStartingRef.current = false;
     }
-  }, [setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, handleProviderBlocked, selectedDevices, showModal, setStatus]);
+  }, [setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, handleProviderBlocked, selectedDevices, showModal, setStatus, isFinishingRecording]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -227,9 +231,13 @@ export function useRecordingStart(
       if (typeof window !== 'undefined') {
         const shouldAutoStart = sessionStorage.getItem('autoStartRecording');
         if (shouldAutoStart === 'true' && !isRecording && !isAutoStarting) {
+          sessionStorage.removeItem('autoStartRecording'); // Clear the flag
+          if (isFinishingRecording) {
+            notifyStartBlockedWhileSaving();
+            return;
+          }
           console.log('Auto-starting recording from navigation...');
           setIsAutoStarting(true);
-          sessionStorage.removeItem('autoStartRecording'); // Clear the flag
 
           // Check the selected transcription provider before starting.
           if (!(await handleProviderBlocked('sidebar_auto'))) {
@@ -289,6 +297,7 @@ export function useRecordingStart(
     checkAutoStartRecording();
   }, [
     isRecording,
+    isFinishingRecording,
     isAutoStarting,
     selectedDevices,
     setMeetingTitle,
@@ -305,6 +314,10 @@ export function useRecordingStart(
     const handleDirectStart = async () => {
       if (isRecording || isAutoStarting) {
         console.log('Recording already in progress, ignoring direct start event');
+        return;
+      }
+      if (isFinishingRecording) {
+        notifyStartBlockedWhileSaving();
         return;
       }
 
@@ -370,6 +383,7 @@ export function useRecordingStart(
     };
   }, [
     isRecording,
+    isFinishingRecording,
     isAutoStarting,
     selectedDevices,
     setMeetingTitle,

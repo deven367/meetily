@@ -881,6 +881,7 @@ pub fn run() {
             audio::recording_commands::get_recording_state,
             audio::recording_commands::get_meeting_folder_path,
             audio::recording_commands::get_last_recording_folder_path,
+            tray::refresh_tray_menu,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,

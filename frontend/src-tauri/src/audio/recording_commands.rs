@@ -985,6 +985,8 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     let (stop_result, mut manager_for_cleanup) = stop_result;
+    // The pipeline has ended: its final flush either handed everything on or marked the loss
+    let transcript_incomplete = manager_for_cleanup.as_ref().is_some_and(|m| m.get_state().transcript_incomplete());
 
     match stop_result {
         Ok(_) => {
@@ -1225,7 +1227,10 @@ async fn stop_recording_for_session<R: Runtime>(
             // The id every save of this recording's meeting must use
             "meeting_id": stopped_meeting_id,
             // Set when the audio could not be saved; null also when auto-save is off
-            "audio_error": audio_error
+            "audio_error": audio_error,
+            // True when the end of the transcript was lost (final flush failed or a final
+            // segment could not be handed to transcription); the audio itself is unaffected
+            "transcript_incomplete": transcript_incomplete
         }),
     )
     .map_err(|e| e.to_string())?;
