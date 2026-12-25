@@ -48,6 +48,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const isPaused = recordingState.isPaused;
   const isGloballyStopping = recordingState.isStopping;
   const isStartingRecording = recordingState.isStartingRecording;
+  const isFinishingRecording = recordingState.isFinishingRecording;
 
   const [showPlayback, setShowPlayback] = useState(false);
   const [recordingPath, setRecordingPath] = useState<string | null>(null);
@@ -119,7 +120,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       const errorMsg = error instanceof Error ? error.message : String(error);
 
       // Check for device-related errors
-      if (errorMsg.startsWith('Your saved ') && errorMsg.includes('Choose a device in Recording Settings.')) {
+      if (errorMsg.includes('could not create the recording folder')) {
+        setDeviceError({
+          title: 'Recording Folder Unavailable',
+          message: 'Meetily could not create a folder for this recording. Please check that:\n• The recordings folder in Settings exists\n• Meetily can write to it, or choose another folder'
+        });
+      } else if (errorMsg.startsWith('Your saved ') && errorMsg.includes('Choose a device in Recording Settings.')) {
         setDeviceError({ title: 'Update Audio Device Selection', message: errorMsg });
       } else if (errorMsg.includes('microphone') || errorMsg.includes('mic') || errorMsg.includes('input')) {
         setDeviceError({
@@ -193,7 +199,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       toast.error(stillRecording ? 'Could not stop recording' : 'Recording stopped with an error', {
         description: error instanceof Error ? error.message : String(error),
       });
-      if (!stillRecording) onRecordingStop(true);
+      if (!stillRecording) {
+        // recording-stopped may not have carried the folder: link the meeting to its audio
+        const folderPath = await invoke<string | null>('get_last_recording_folder_path').catch(() => null);
+        if (folderPath) sessionStorage.setItem('last_recording_folder_path', folderPath);
+        onRecordingStop(true);
+      }
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
@@ -415,8 +426,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                             Analytics.trackButtonClick('start_recording', 'recording_controls');
                             handleStartRecording();
                           }}
-                          disabled={isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording}
-                          className={`w-12 h-12 flex items-center justify-center ${isStarting || isProcessing || isValidatingModel || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
+                          disabled={isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording || isFinishingRecording}
+                          className={`w-12 h-12 flex items-center justify-center ${isStarting || isProcessing || isValidatingModel || isStartingRecording || isFinishingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
                             } rounded-full text-white transition-colors relative`}
                         >
                           {isValidatingModel || isStartingRecording ? (
@@ -427,7 +438,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                         </button>
                       </TooltipTrigger>
                       <TooltipContent>
-                        <p>Start recording</p>
+                        <p>{isFinishingRecording ? 'Saving the previous recording...' : 'Start recording'}</p>
                       </TooltipContent>
                     </Tooltip>
                   ) : (

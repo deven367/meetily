@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
 
 /**
@@ -27,6 +28,19 @@ export enum RecordingStatus {
   ERROR = 'error'                         // Error occurred
 }
 
+// A new recording clears the transcript state that the previous recording's save reads, so no
+// start may begin between Stop and the end of that save. IDLE, COMPLETED and ERROR never block.
+export const isFinishingRecording = (status: RecordingStatus) =>
+  status === RecordingStatus.STOPPING ||
+  status === RecordingStatus.PROCESSING_TRANSCRIPTS ||
+  status === RecordingStatus.SAVING;
+
+export const notifyStartBlockedWhileSaving = () =>
+  toast.info('Still saving the previous recording', {
+    description: 'Start the new recording once it has been saved.',
+    duration: 5000,
+  });
+
 interface RecordingState {
   isRecording: boolean;           // Is a recording session active
   isPaused: boolean;              // Is the recording paused
@@ -48,6 +62,7 @@ interface RecordingStateContextType extends RecordingState {
   isProcessing: boolean;
   isSaving: boolean;
   isStartingRecording: boolean;
+  isFinishingRecording: boolean;  // Previous recording is between Stop and the end of its save
 }
 
 const RecordingStateContext = createContext<RecordingStateContextType | null>(null);
@@ -72,6 +87,22 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Lets the native tray refuse a start before it reloads the page: a reload would drop the
+  // recording that is still being saved. Returns true when the start was refused.
+  const statusRef = useRef(state.status);
+  statusRef.current = state.status;
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as any).startRefusedWhileSaving = () => {
+      if (!isFinishingRecording(statusRef.current)) return false;
+      notifyStartBlockedWhileSaving();
+      // The tray already shows "Starting": put it back
+      invoke('refresh_tray_menu').catch(() => {});
+      return true;
+    };
+    return () => { delete (window as any).startRefusedWhileSaving; };
+  }, []);
 
   // NEW: Status setter with logging
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -175,6 +206,18 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
           console.log('[RecordingStateContext] Recording stopped event:', payload);
+          if (payload.audio_error) {
+            toast.error('The audio recording could not be saved', {
+              description: `${payload.audio_error} The transcript is still saved.`,
+              duration: 10000,
+            });
+          }
+          if (payload.transcript_incomplete) {
+            toast.warning('The transcript may be incomplete', {
+              description: 'The end of the recording could not be transcribed. Open the meeting and use Enhance to retranscribe the recording.',
+              duration: 10000,
+            });
+          }
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
             // This ensures smooth UI transition for tray/keyboard stops
@@ -370,6 +413,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     isProcessing: state.status === RecordingStatus.PROCESSING_TRANSCRIPTS,
     isSaving: state.status === RecordingStatus.SAVING,
     isStartingRecording: state.status === RecordingStatus.STARTING,
+    isFinishingRecording: isFinishingRecording(state.status),
   }), [state, setStatus]);
 
   return (

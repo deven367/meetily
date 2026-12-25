@@ -525,9 +525,9 @@ pub fn get_language_preference_internal() -> Option<String> {
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
 }
 
-/// How long quitting may wait for the recording. Stopping saves the audio only after
-/// transcribing the remaining speech, for which it allows 10 minutes by itself. The app
-/// stays responsive and shows the progress meanwhile.
+/// How long quitting may wait for the recording. A stop for a quit saves the audio first,
+/// then transcribes the remaining speech within what is left of this limit. The app stays
+/// responsive and shows the progress meanwhile.
 const EXIT_FINALIZE_LIMIT: Duration = Duration::from_secs(11 * 60);
 
 /// The same limit when the event loop is already ending and the app cannot respond.
@@ -584,10 +584,13 @@ async fn finish_within(
     }
 }
 
-/// Stop and save the recording in progress, or wait for a stop that is already running.
-async fn stop_recording_for_exit<R: Runtime>(app: AppHandle<R>) {
-    use audio::recording_commands::{is_recording, stop_recording, RecordingArgs, StopOutcome};
+/// Stop and save the recording in progress, or wait for a stop that is already running,
+/// within `limit`: the stop saves the audio before it waits for transcription. Then save
+/// the meeting of a stopped recording that the frontend has not saved yet.
+async fn stop_recording_for_exit<R: Runtime>(app: AppHandle<R>, limit: Duration) {
+    use audio::recording_commands::{begin_exit, is_recording, stop_recording, RecordingArgs, StopOutcome};
 
+    begin_exit(limit);
     while is_recording().await {
         match stop_recording(app.clone(), RecordingArgs { save_path: String::new() }).await {
             Ok(StopOutcome::AlreadyStopping) => {
@@ -595,15 +598,21 @@ async fn stop_recording_for_exit<R: Runtime>(app: AppHandle<R>) {
             }
             Ok(outcome) => {
                 log::info!("Recording finalized before exit: {:?}", outcome);
-                return;
+                break;
             }
             Err(e) => {
                 log::error!("Failed to stop recording before exit: {}", e);
-                return;
+                break;
             }
         }
     }
+    if tokio::time::timeout(EXIT_SAVE_LIMIT, api::api::save_unsaved_meeting(&app)).await.is_err() {
+        log::error!("Stopped meeting not saved within {:?}, exiting anyway", EXIT_SAVE_LIMIT);
+    }
 }
+
+/// How long a quit waits to save a stopped meeting that the frontend has not saved yet
+const EXIT_SAVE_LIMIT: Duration = Duration::from_secs(10);
 
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -871,6 +880,8 @@ pub fn run() {
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
             audio::recording_commands::get_meeting_folder_path,
+            audio::recording_commands::get_last_recording_folder_path,
+            tray::refresh_tray_menu,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,
@@ -1020,9 +1031,10 @@ pub fn run() {
                     tray::focus_main_window(_app_handle);
                 }
                 tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    // Also held for a stopped meeting the frontend has not saved yet
                     let recording = tauri::async_runtime::block_on(
                         audio::recording_commands::is_recording(),
-                    );
+                    ) || api::api::has_unsaved_meeting();
                     let finalized = EXIT_FINALIZED.load(Ordering::SeqCst);
                     match exit_action(recording, code, finalized, &EXIT_FINALIZING) {
                         ExitAction::Proceed => {}
@@ -1038,7 +1050,7 @@ pub fn run() {
                                 // Show the shutdown progress instead of appearing to ignore Quit
                                 tray::focus_main_window(&app);
                                 tray::set_tray_state(&app, tray::RecordingState::Stopping);
-                                finish_within(EXIT_FINALIZE_LIMIT, stop_recording_for_exit(app.clone())).await;
+                                finish_within(EXIT_FINALIZE_LIMIT, stop_recording_for_exit(app.clone(), EXIT_FINALIZE_LIMIT)).await;
                                 EXIT_FINALIZED.store(true, Ordering::SeqCst);
                                 app.exit(code.unwrap_or(0));
                             });
@@ -1050,11 +1062,11 @@ pub fn run() {
                     // out, and restarting after an update
                     if !EXIT_FINALIZED.load(Ordering::SeqCst) {
                         tauri::async_runtime::block_on(async {
-                            if audio::recording_commands::is_recording().await {
+                            if audio::recording_commands::is_recording().await || api::api::has_unsaved_meeting() {
                                 log::info!("Exiting while recording, saving it first...");
                                 finish_within(
                                     EXIT_FINALIZE_LIMIT_BLOCKING,
-                                    stop_recording_for_exit(_app_handle.clone()),
+                                    stop_recording_for_exit(_app_handle.clone(), EXIT_FINALIZE_LIMIT_BLOCKING),
                                 )
                                 .await;
                             }

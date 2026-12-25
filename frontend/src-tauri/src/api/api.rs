@@ -2,7 +2,7 @@ use log::{debug as log_debug, error as log_error, info as log_info, warn as log_
 use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::{
@@ -31,6 +31,9 @@ pub struct ApiResponse<T> {
 pub struct Meeting {
     pub id: String,
     pub title: String,
+    // Lets startup recovery skip meetings that were saved while the app quit
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -378,6 +381,7 @@ pub async fn api_get_meetings<R: Runtime>(
                 .map(|m| Meeting {
                     id: m.id,
                     title: m.title,
+                    folder_path: m.folder_path,
                 })
                 .collect();
             Ok(result)
@@ -1013,6 +1017,107 @@ pub async fn api_save_meeting_title<R: Runtime>(
     }
 }
 
+/// Recording folder and meeting id of the meeting saved while quitting. A frontend save of
+/// the same recording that races the quit gets this meeting back instead of a duplicate.
+static SAVED_ON_EXIT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn meeting_saved_on_exit(folder_path: Option<&str>) -> Option<String> {
+    match (folder_path, SAVED_ON_EXIT.lock().unwrap().as_ref()) {
+        (Some(folder), Some((saved_folder, meeting_id))) if folder == saved_folder => Some(meeting_id.clone()),
+        _ => None,
+    }
+}
+
+/// Save the meeting of a recording stopped for a quit, with the segments the recording
+/// kept, through the repository `api_save_transcript` uses.
+pub async fn save_meeting_on_exit<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: Option<String>,
+    meeting_title: &str,
+    segments: &[crate::audio::recording_saver::TranscriptSegment],
+    folder_path: Option<String>,
+) -> Result<String, String> {
+    let state = app.try_state::<AppState>().ok_or("The database is not available")?;
+    let meeting_id = TranscriptsRepository::save_transcript(
+        state.db_manager.pool(),
+        meeting_id,
+        meeting_title,
+        &transcripts_from_recording(segments),
+        folder_path.clone(),
+    )
+    .await
+    .map_err(|e| format!("Failed to save transcript: {}", e))?;
+    if let Some(folder) = folder_path {
+        *SAVED_ON_EXIT.lock().unwrap() = Some((folder, meeting_id.clone()));
+    }
+    Ok(meeting_id)
+}
+
+/// A stopped recording whose meeting the frontend has not saved yet. A quit saves it, so that
+/// it is in the list on the next launch even if the frontend does not get to it.
+pub struct UnsavedMeeting {
+    pub meeting_id: Option<String>,
+    pub title: String,
+    pub segments: Vec<crate::audio::recording_saver::TranscriptSegment>,
+    pub folder: Option<String>,
+}
+
+/// Set when a stop ends, cleared by the frontend's save of that meeting, by the next
+/// recording's start and by the quit that saves it.
+static UNSAVED_MEETING: std::sync::Mutex<Option<UnsavedMeeting>> = std::sync::Mutex::new(None);
+
+pub fn set_unsaved_meeting(meeting: Option<UnsavedMeeting>) {
+    *UNSAVED_MEETING.lock().unwrap() = meeting;
+}
+
+pub fn has_unsaved_meeting() -> bool {
+    UNSAVED_MEETING.lock().unwrap().is_some()
+}
+
+/// Whether a save with this meeting id and folder is a save of `meeting`. Without an id only
+/// the folder can tell, and a recording without a folder cannot be told apart.
+fn saves_meeting(meeting: &UnsavedMeeting, meeting_id: Option<&str>, folder: Option<&str>) -> bool {
+    (meeting_id.is_some() && meeting_id == meeting.meeting_id.as_deref())
+        || (folder.is_some() && folder == meeting.folder.as_deref())
+}
+
+/// The frontend saved this meeting: a quit no longer needs to.
+fn forget_unsaved_meeting(meeting_id: Option<&str>, folder: Option<&str>) {
+    let mut unsaved = UNSAVED_MEETING.lock().unwrap();
+    if unsaved.as_ref().is_some_and(|m| saves_meeting(m, meeting_id, folder)) {
+        *unsaved = None;
+    }
+}
+
+/// Quitting: save the stopped recording's meeting that the frontend has not saved yet.
+pub async fn save_unsaved_meeting<R: Runtime>(app: &AppHandle<R>) {
+    let unsaved = UNSAVED_MEETING.lock().unwrap().take();
+    let Some(m) = unsaved else { return };
+    match save_meeting_on_exit(app, m.meeting_id, &m.title, &m.segments, m.folder).await {
+        Ok(_) => log_info!("Stopped meeting saved before quitting; segment_count={}", m.segments.len()),
+        Err(e) => log_error!("Failed to save the stopped meeting before quitting: {}", e),
+    }
+}
+
+/// The recording's segments as the frontend sends them to `api_save_transcript`, in order.
+fn transcripts_from_recording(
+    segments: &[crate::audio::recording_saver::TranscriptSegment],
+) -> Vec<TranscriptSegment> {
+    let mut segments: Vec<_> = segments.iter().collect();
+    segments.sort_by_key(|segment| segment.sequence_id);
+    segments
+        .into_iter()
+        .map(|segment| TranscriptSegment {
+            id: segment.id.clone(),
+            text: segment.text.clone(),
+            timestamp: segment.display_time.clone(),
+            audio_start_time: Some(segment.audio_start_time),
+            audio_end_time: Some(segment.audio_end_time),
+            duration: Some(segment.duration),
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn api_save_transcript<R: Runtime>(
     _app: AppHandle<R>,
@@ -1021,6 +1126,8 @@ pub async fn api_save_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
     auth_token: Option<String>,
+    // The id from `recording-started`: a meeting already saved under it is returned as is
+    meeting_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -1028,6 +1135,15 @@ pub async fn api_save_transcript<R: Runtime>(
         folder_path.is_some(),
         auth_token.is_some()
     );
+
+    if let Some(meeting_id) = meeting_saved_on_exit(folder_path.as_deref()) {
+        log_info!("Recording was already saved while quitting; meeting_id={}", meeting_id);
+        return Ok(serde_json::json!({
+            "status": "success",
+            "message": "Transcript saved successfully",
+            "meeting_id": meeting_id
+        }));
+    }
 
     // Convert serde_json::Value to TranscriptSegment
     let transcripts_to_save: Vec<TranscriptSegment> = transcripts
@@ -1045,13 +1161,16 @@ pub async fn api_save_transcript<R: Runtime>(
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
         pool,
+        meeting_id.clone(),
         &meeting_title,
         &transcripts_to_save,
-        folder_path,
+        folder_path.clone(),
     )
     .await
     {
-        Ok(meeting_id) => {
+        Ok(saved_id) => {
+            forget_unsaved_meeting(meeting_id.as_deref(), folder_path.as_deref());
+            let meeting_id = saved_id;
             log_info!(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
@@ -1501,5 +1620,79 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_save_tests {
+    use super::{
+        forget_unsaved_meeting, has_unsaved_meeting, meeting_saved_on_exit, saves_meeting, set_unsaved_meeting,
+        transcripts_from_recording, UnsavedMeeting, SAVED_ON_EXIT,
+    };
+    use crate::audio::recording_saver::TranscriptSegment;
+
+    fn segment(sequence_id: u64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("seg_{sequence_id}"),
+            text: text.to_string(),
+            audio_start_time: sequence_id as f64,
+            audio_end_time: sequence_id as f64 + 0.5,
+            duration: 0.5,
+            display_time: format!("[00:0{sequence_id}]"),
+            confidence: 1.0,
+            sequence_id,
+        }
+    }
+
+    #[test]
+    fn recording_segments_are_saved_in_order_with_their_timing() {
+        let saved = transcripts_from_recording(&[segment(2, "second"), segment(1, "first")]);
+        let texts: Vec<_> = saved.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["first", "second"]);
+        assert_eq!(saved[0].timestamp, "[00:01]");
+        assert_eq!(saved[0].audio_start_time, Some(1.0));
+        assert_eq!(saved[0].audio_end_time, Some(1.5));
+        assert_eq!(saved[0].duration, Some(0.5));
+    }
+
+    #[test]
+    fn only_a_save_of_the_same_recording_gets_the_meeting_saved_on_exit() {
+        assert_eq!(meeting_saved_on_exit(Some("/recordings/a")), None);
+        *SAVED_ON_EXIT.lock().unwrap() = Some(("/recordings/a".into(), "meeting-1".into()));
+        assert_eq!(meeting_saved_on_exit(Some("/recordings/a")).as_deref(), Some("meeting-1"));
+        assert_eq!(meeting_saved_on_exit(Some("/recordings/b")), None);
+        assert_eq!(meeting_saved_on_exit(None), None);
+    }
+
+    fn unsaved(meeting_id: Option<&str>, folder: Option<&str>) -> UnsavedMeeting {
+        UnsavedMeeting {
+            meeting_id: meeting_id.map(Into::into),
+            title: "Standup".into(),
+            segments: vec![],
+            folder: folder.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_save_is_of_the_stopped_meeting_only_when_its_id_or_folder_matches() {
+        let with_folder = unsaved(Some("meeting-1"), Some("/recordings/a"));
+        assert!(saves_meeting(&with_folder, Some("meeting-1"), None));
+        assert!(saves_meeting(&with_folder, None, Some("/recordings/a")));
+        assert!(!saves_meeting(&with_folder, Some("meeting-2"), Some("/recordings/b")));
+        // No folder: only the id tells, never two missing folders
+        let folderless = unsaved(Some("meeting-1"), None);
+        assert!(saves_meeting(&folderless, Some("meeting-1"), None));
+        assert!(!saves_meeting(&folderless, None, None));
+        assert!(!saves_meeting(&folderless, Some("meeting-2"), None));
+        assert!(!saves_meeting(&unsaved(None, None), None, None));
+    }
+
+    #[test]
+    fn the_frontend_save_of_the_stopped_meeting_clears_it_and_others_do_not() {
+        set_unsaved_meeting(Some(unsaved(Some("meeting-1"), None)));
+        forget_unsaved_meeting(Some("meeting-recovered"), None);
+        assert!(has_unsaved_meeting());
+        forget_unsaved_meeting(Some("meeting-1"), None);
+        assert!(!has_unsaved_meeting());
     }
 }

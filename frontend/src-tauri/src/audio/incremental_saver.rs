@@ -111,6 +111,11 @@ impl IncrementalAudioSaver {
         Ok(())
     }
 
+    /// Whether any audio reached the saver, so that `finalize` has something to merge
+    pub fn has_audio(&self) -> bool {
+        self.checkpoint_count > 0 || !self.checkpoint_buffer.is_empty()
+    }
+
     /// Finalize the recording: save final checkpoint, merge all checkpoints, cleanup
     ///
     /// Returns the path to the final merged audio.mp4 file
@@ -216,6 +221,11 @@ impl IncrementalAudioSaver {
     /// Get the meeting folder path
     pub fn get_meeting_folder(&self) -> &PathBuf {
         &self.meeting_folder
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_samples(&self) -> usize {
+        self.checkpoint_buffer.iter().map(|c| c.data.len()).sum()
     }
 
     /// Get current checkpoint count

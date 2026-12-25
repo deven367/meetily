@@ -1,7 +1,7 @@
 # Meetily — Work Progress & Handoff
 
 Personal fork of `Zackriya-Solutions/meetily` (removed from fork network; upstream
-issues referenced by number for traceability). Last updated: 2026-12-24.
+issues referenced by number for traceability). Last updated: 2026-12-24 (late).
 
 ## Environment notes (this machine: macOS, Apple Silicon)
 
@@ -44,10 +44,12 @@ issues referenced by number for traceability). Last updated: 2026-12-24.
   with a background `gh run watch <id> --exit-status`); a PR in a GitHub stack must be
   merged with the stack option.
 
-- Frontend type check: `cd frontend && npx tsc --noEmit | grep -v '^tests/'` must print
-  nothing. Since the upstream merge the bare command reports 26 errors, all under
-  `tests/` (the local install lacks `bun:test` / `react-test-renderer` types; `bun` is
-  not installed, and CI does not run the frontend tests).
+- Frontend checks (since PR #37): `cd frontend && npx tsc --noEmit && npx tsc -p tsconfig.test.json`
+  must both exit 0. CI runs every test file in its own process with bun 1.3.14; locally,
+  without bun installed: `for f in $(find tests -name '*.test.*'); do npx --yes bun@1.3.14 test "$f"; done`.
+- **Two Linux build slots on omarchy** (since 2026-12-24), so two agents can compile Rust
+  at once, one per slot: `~/builds/meetily` + `run.sh`, and `~/builds/meetily-b` +
+  `run-b.sh` (own target dir). Never share a slot between two agents.
 
 ## Initial 7 open PRs reviewed and merged (2026-08-31)
 
@@ -113,7 +115,80 @@ Known behavior matrix (user-verified, 2026-08-31):
 - Long local summaries (Ollama/BuiltInAI): previously dropped ranges between
   chunks; fixed by PR #14, CI-verified.
 
-## Current state (2026-12-23, evening)
+## Current state (2026-12-24, late)
+
+- `main` is upstream v0.5.1 plus the fork, through PR #49. Everything below is verified by
+  unit tests, type checks and the macOS CI build only: **nothing merged on 2026-12-24 has
+  been tried in the running app.** Test counts on `main` after #49: 426 on Linux, 363 on
+  macOS (the Linux count includes Linux-only tests). A manual checklist is at the end of
+  this section.
+- Merged 2026-12-24 (numbers after "upstream" are upstream issues):
+  - #35 CI speed, #36 audio lifecycle (drift, pause flush, quit, zombies, decoder RAM),
+    #37 updater endpoint, stop recovery, Urdu, summary timeout. See the README list.
+  - #38 README: "What this fork adds".
+  - #39 real microphone/system levels in the recording indicator (upstream 970); the
+    sine-wave `simple_level_monitor` and its three commands are deleted.
+  - #40 onboarding can skip the summary model (899), no-speech import warning (774),
+    one local-time meeting title format (807).
+  - #41 per-meeting model choice (981; new command `api_save_api_key`), remembered
+    template (422), save transcript to a file (441, via the existing `save_transcript`
+    command: the fs plugin is a dependency but is not registered).
+  - #42 `max_completion_tokens` retry (364), meeting title and save time in the final
+    summary prompt (717), 2 s bound on the device monitor join (885).
+  - #43 warnings for untranscribed imports (774) and unwritten transcript files (777;
+    new event `retranscription-warning`).
+  - #44 no data loss on quit, failed stop or failed save (781 and the audit below).
+  - #46 live speech is cut at 20 s at a quiet frame (756); the Silero session keeps
+    running across a cut. A failed VAD session rebuild is retried every 5 s.
+  - #47 quit-save follow-ups: a stopped recording is remembered in Rust until the
+    frontend saves it, so a quit in between saves it; every recording has a meeting id
+    from start (`recording-started` and `recording-stopped` carry `meeting_id`,
+    `api_save_transcript` takes an optional `meetingId`), and a save under an id that
+    already has a row returns that meeting.
+  - #49 no start while the previous recording is being saved (one predicate,
+    `isFinishingRecording`; the tray asks the page before reloading and the page calls
+    the new `refresh_tray_menu` command when it refuses); `transcript_incomplete` on
+    `recording-stopped` when the end of the transcript was lost (775).
+- **Audit of #36/#37 (2026-12-24)** found that quitting during a recording never wrote
+  the meeting row, that a Dock quit could exit before the audio was written, and that a
+  failed stop could leave the app stuck. #44 and #47 fix these.
+- **Independent reviews** (fresh context, given the branch and criteria only) ran on
+  #44, #46 and #47. Each found something the tests had not: #44 the gaps that became
+  #47; #46 a timeline offset counted twice when a VAD session is rebuilt during a flush;
+  #47 a save that used the current recording's id instead of the stopped one's. The last
+  two were fixed before merging.
+- **Draft, needs a look in a real menu bar: PR #45** (upstream 421, monochrome template
+  tray icon). DMG from run 51693508660.
+- **Manual checklist for the next DMG** (riskiest first): quit during a recording, then
+  relaunch (meeting listed once, audio plays, no recovery prompt); Stop then quit within
+  a few seconds (same); 30 s of speech without a pause (a segment after about 20 s, no
+  repeated or missing words at the cut); pause and resume mid-sentence (timestamps still
+  match the audio); recording bars follow the voice and system audio; per-meeting model
+  leaves the Settings default alone; Save next to Copy writes the transcript; an import
+  with no speech warns; Start is disabled for a few seconds after Stop, also from the tray.
+
+## Open items
+
+|Item|What|Note|
+|---|---|---|
+|Upstream 518|Deleting a meeting leaves its files on disk|Destructive: needs a path guard (only inside the recordings root) and a confirmation. Ask before building.|
+|Silero buffer|The VAD library holds the whole open utterance until a pause (about 230 MB per hour of non-stop audio)|Needs a silero-rs fix (`take_until` panics at the next speech end) or a session rollover.|
+|Stuck "stopping" status|A stop that fails after its first progress event without emitting `recording-stopped` leaves starting blocked until restart|Failure inside a failure; needs a reset when the backend reports not recording.|
+|Untested wiring|The quit-time saves and the stop save's meeting id have helper tests only|The crate has no Tauri test harness; needs one or a manual checklist.|
+|Mixer|Gaps of 500 ms or less leave a mic/system offset of up to 500 ms; a late burst pads both streams|Minor; needs capture timestamps to fix properly.|
+|Onboarding|The "skip summary model" choice is not persisted across an app restart mid-onboarding|Minor.|
+|Summaries|A quit-saved meeting skips the frontend's summary-language pinning|Minor.|
+|Signing|Builds are unsigned|Needs an Apple Developer ID certificate and notarization secrets.|
+|Dead code|`audio/level_monitor.rs`, the monitoring calls in `DeviceSelection.tsx`, `useModelConfiguration.ts`|Unreferenced; left alone to keep upstream merges clean.|
+
+## Working pattern
+
+Fix -> PR -> independent review for anything touching recording, saving or exit ->
+macOS build green on the PR head -> merge -> delete the branch (and its Actions caches).
+Take new work from the table above, then from upstream's open issues (last full triage:
+2026-12-24, 245 open, about 47 read in full).
+
+## State as of 2026-12-23 (history)
 
 - `main` @ `443b37b` (no behavior change since `d99d0ea`; #31, #32 and #34 are CI and docs only, #33 removes compiler warnings) is **upstream v0.5.1 + the fork's features**, app version 0.5.1
   (#28 and #29 merged 2026-12-24 after the user's retest passed; its tree is identical
@@ -196,72 +271,3 @@ Known behavior matrix (user-verified, 2026-08-31):
   on a cloud provider (toast, recording continues); retranscribe and import with a
   cloud model; change the recordings folder and record; summary with each provider in
   use; drag the transcript/summary splitter.
-
-## Known follow-ups from the merge review (not started)
-
-- Cloud import/retranscribe unloads the local Whisper model afterwards
-  (`unload_engine_after_batch(false)` in `retranscription.rs` / `import.rs`).
-- The folder-change toast shows device details (`RecordingSettings.tsx`). Cosmetic.
-- The updater still points at upstream's release feed (`tauri.conf.json`); a fork build
-  could be offered an upstream update that lacks cloud transcription.
-
-## Triage (refreshed 2026-12-23 against fork code; all still open upstream)
-
-Superseded by the upstream merge: #592 (layout + reasoning strip), #915. Not
-reproducible in this code: #752. Skip: #698 (Windows), #1006 (archived backend), #726
-(needs macOS 26 repro).
-
-|Issue|What|Evidence (pre-merge paths)|Size|
-|---|---|---|---|
-#827|Urdu missing from summary languages|`src/lib/summary-languages.ts`, `summary/processor.rs::language_name_from_code`|S|
-#891|Zombie processes from fire-and-forget `Command::spawn()` (`open`, `osascript`)|`utils.rs:21`, `api/api.rs:1054-1070`, others; `.status()` swap|S|
-#851|Mic/system drift: `can_mix` uses `||` instead of both-ready|`audio/pipeline.rs:87-90`; hot path, needs a ring-buffer unit test|S, risky|
-#835|Pause mid-sentence leaves the VAD segment open|`audio/recording_manager.rs::pause_recording`; port upstream PR #836|M|
-#871|Quit / Cmd+Q during recording start/stop loses the tail|`tray.rs:51`, no `ExitRequested` arm in `lib.rs`|M|
-#970|Audio-level meter is a fake sine wave|`audio/simple_level_monitor.rs:50`; upstream PR #1008 (~450 lines)|L|
-#1010|Import of a 1 h file peaks at 2.8 GB|`audio/decoder.rs:547` accumulates all samples|M-L|
-#863|Summary request timeout fixed at 300 s|`summary/llm_client.rs:8`|S|
-#911 / #912|Ignored `[patch.crates-io]`; `build-gpu.sh` ignores `CARGO_TARGET_DIR`|`Cargo.toml:210`, `build-gpu.sh:154`|S|
-
-## Next agent course of action
-
-0. **Merged 2026-12-24: PR #32 (README) and PR #31 (CI), `main` @ `afa7c99`.**
-   - #32: fork notice, install steps for the unsigned fork build (Actions artifact,
-     Open Anyway), "by default" on the local-only claims, upstream links to v0.5.1.
-     Links checked; the Open Anyway steps were not tried on a quarantined copy.
-   - #31: actions on Node 24 (checkout v7, cache v6, setup-node v7, upload-artifact v7,
-     github-script v9, pnpm/action-setup **v5**; v6 installs pnpm 11 despite
-     `version: 10`, pnpm/action-setup#225); `build.yml` pnpm 8 -> 10; Gatekeeper wording
-     in the build summary and `WORKFLOWS_OVERVIEW.md`. Verified by run 51496061492 on
-     `19db836`: green, 313 tests, no Node 20 annotation, pnpm 10.34.10, v4 caches
-     restored by cache v6. Push build on `main` = run 51497003275.
-   - Still unverified: `release.yml` / `build.yml` only run through Release (creates a
-     draft release), so the github-script v9 bump and the pnpm 10 pin there have not run.
-   - Signed DMG (user asked 2026-12-23, undecided): needs the user's Apple Developer ID
-     cert + notarization secrets; upstream's signing steps were removed in `818eb53` and
-     can be restored from `zackriya/main`. Free alternative: self-signed cert (untested).
-   - **Merged 2026-12-24: PR #33 (zero Rust warnings) and PR #34 (CI speed), `main` @
-     `443b37b`.** Push build = run 51503052826: green, 313 tests, 0 cargo/rustc warning
-     lines (70 before). Opus 5.5 reviewed both: MERGE.
-     - #33: the `[patch.crates-io]` (src-tauri) and `[profile.release]` (llama-helper)
-       sections are deleted; Cargo ignored both in non-root members, `Cargo.lock` is
-       unchanged. 26 informational build-script `cargo:warning=` lines are `eprintln!`
-       now, 19 real ones stay. The rest is cfg gates, allows and unused items; the two
-       unread `audio/pipeline.rs` fields are kept on purpose (channel/drop timing).
-     - Measured and rejected: `crate-type = ["rlib"]` for the app lib (omarchy, 4
-       alternating rebuilds each: 71.0 s vs 72.0 s mean; two CI pairs disagreed).
-     - Not done: `cargo fmt` would rewrite 115 of 149 Rust files (about 10k lines) and
-       turn every upstream merge into conflicts; clippy is not in the omarchy image, so
-       there is no count. `build.yml` / `release.yml` still use Node 20.
-1. Record the user's retest result for the DMG from run 51447945837 here (the stack
-   #24, #25, #21, #27 is merged).
-2. Turn each confirmed regression from the retest into its own PR. Done so far: #28
-   and #29 (merged, see Current state). Open offer to the user: close the remaining
-   save gap where `stop_recording` itself throws (`RecordingControls` still calls
-   `onRecordingStop(false)` there, so no meeting row is saved).
-3. Then take triage items top-down (#827 Urdu, #891 zombies, #851 drift with a
-   ring-buffer unit test), one PR each. Re-check line numbers: the table predates the
-   upstream merge.
-4. Treat cloud transcription transport (rustls, retry) as closed unless a new
-   reproducible regression appears.
-5. Working pattern: fix -> PR -> review -> macOS release build -> merge -> delete branch.

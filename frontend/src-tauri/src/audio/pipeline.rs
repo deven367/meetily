@@ -20,8 +20,8 @@ use super::vad::{ContinuousVadProcessor};
 /// length. The live path cannot: with continuous audio (e.g. a podcast played
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
-/// accumulated-speech-buffer warning threshold. Bounded live segmentation
-/// during continuous speech is tracked separately in #756.
+/// accumulated-speech-buffer warning threshold. Speech that never pauses for
+/// 500ms is bounded separately, by the forced cut in `vad.rs` (#756).
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1130,8 +1130,8 @@ impl AudioPipeline {
         // batch value (2000ms, `import.rs`/`retranscription.rs`) was tried here
         // first, but under continuous system audio it kept a VAD segment open
         // indefinitely and withheld live transcript emission, so live and batch
-        // deliberately diverge. Bounded live segments under continuous speech
-        // are tracked in #756.
+        // deliberately diverge. Speech that never pauses is bounded by the
+        // forced cut in `vad.rs` (#756).
         let vad_processor =
             ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(
@@ -1263,6 +1263,7 @@ impl AudioPipeline {
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
+                            self.state.mark_transcript_incomplete();
                         } else {
                             self.chunk_id_counter += 1;
                         }
@@ -1306,6 +1307,7 @@ impl AudioPipeline {
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
+                            self.state.mark_transcript_incomplete();
                         } else {
                             self.chunk_id_counter += 1;
                         }
@@ -1314,7 +1316,10 @@ impl AudioPipeline {
                     }
                 }
             }
-            Err(error) => self.log_stats.record_vad_failure(VadOperation::Flush, &error),
+            Err(error) => {
+                self.log_stats.record_vad_failure(VadOperation::Flush, &error);
+                self.state.mark_transcript_incomplete();
+            }
         }
         Ok(())
     }
@@ -1690,7 +1695,7 @@ mod arrival_mixing_tests {
     }
 
     #[test]
-    fn gap_shorter_than_the_stall_limit_does_not_leave_a_permanent_offset() {
+    fn gap_longer_than_the_jitter_limit_is_filled_with_silence() {
         let mut ring = ArrivalRingBuffer::new(48000);
         ring.add_samples(DeviceType::Microphone, vec![1.0; 480]);
         ring.add_samples(DeviceType::System, vec![2.0; 480]);
@@ -1774,6 +1779,49 @@ mod pipeline_flush_tests {
             recorded.extend(chunk.data);
         }
         assert_eq!(recorded, vec![0.75; 40_000]);
+    }
+
+    /// Stop after 3.1 s of speech that no silence closes, so that only the final flush hands
+    /// the segment to transcription. Returns whether the stop found the transcript incomplete.
+    async fn stop_after_speech(transcription_open: bool) -> bool {
+        let state = RecordingState::new();
+        let (transcription_sender, transcription) = mpsc::unbounded_channel();
+        let mut manager = AudioPipelineManager::new();
+        manager
+            .start(
+                state.clone(), transcription_sender, 0, 48000, None,
+                "mic".into(), InputDeviceKind::Wired, "none".into(), InputDeviceKind::Unknown,
+            )
+            .unwrap();
+        state.start_recording().unwrap();
+        let speech = super::super::vad::tests::generate_sustained_vowel(3.1, 48000);
+        for (index, data) in speech.chunks(480).enumerate() {
+            state
+                .send_audio_chunk(AudioChunk {
+                    data: data.to_vec(),
+                    sample_rate: 48000,
+                    timestamp: (index * 480) as f64 / 48000.0,
+                    chunk_id: index as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+        if !transcription_open {
+            drop(transcription);
+        }
+        state.stop_recording();
+        manager.force_flush_and_stop().await.unwrap();
+        state.transcript_incomplete()
+    }
+
+    #[tokio::test]
+    async fn a_final_segment_that_cannot_reach_transcription_is_reported() {
+        assert!(stop_after_speech(false).await);
+    }
+
+    #[tokio::test]
+    async fn a_normal_final_flush_is_not_reported() {
+        assert!(!stop_after_speech(true).await);
     }
 
     #[tokio::test]
