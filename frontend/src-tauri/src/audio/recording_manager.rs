@@ -571,6 +571,11 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    /// Where the transcript listener adds segments, also after a stop took the manager
+    pub fn transcript_sink(&self) -> super::recording_saver::TranscriptSink {
+        self.recording_saver.transcript_sink()
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);

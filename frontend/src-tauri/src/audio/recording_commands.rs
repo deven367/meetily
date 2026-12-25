@@ -611,6 +611,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    let transcript_sink = manager.transcript_sink();
 
     // Store the manager globally to keep it alive
     {
@@ -655,16 +656,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     sequence_id: update.sequence_id,
                 };
 
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
+                // Save to the recording, also while a stop holds its manager
+                transcript_sink.add(segment);
             }
         });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
+        // A listener left by a stop that failed must not add this recording's segments to
+        // the previous recording
+        let stale = TRANSCRIPT_LISTENER_ID.lock().unwrap().replace(listener_id);
+        if let Some(stale) = stale {
+            app.unlisten(stale);
+        }
         info!("✅ Transcript-update event listener registered for history persistence");
     }
 
@@ -830,6 +831,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    let transcript_sink = manager.transcript_sink();
 
     // Store the manager globally to keep it alive
     {
@@ -874,16 +876,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                     sequence_id: update.sequence_id,
                 };
 
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
+                // Save to the recording, also while a stop holds its manager
+                transcript_sink.add(segment);
             }
         });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
+        // A listener left by a stop that failed must not add this recording's segments to
+        // the previous recording
+        let stale = TRANSCRIPT_LISTENER_ID.lock().unwrap().replace(listener_id);
+        if let Some(stale) = stale {
+            app.unlisten(stale);
+        }
         info!("✅ Transcript-update event listener registered for history persistence");
     }
 
@@ -994,16 +996,6 @@ async fn stop_recording_for_session<R: Runtime>(
         audio_saved = true;
     }
 
-    // Step 1.5: Clean up transcript listener to release microphone
-    // Unlisten transcript-update event to prevent lingering references
-    {
-        use tauri::Listener;
-        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
-            app.unlisten(listener_id);
-            info!("✅ Transcript-update listener removed");
-        }
-    }
-
     // Step 2: Signal transcription workers to finish processing ALL queued chunks
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -1074,6 +1066,16 @@ async fn stop_recording_for_session<R: Runtime>(
         progress_task.abort();
     } else {
         info!("ℹ️ No transcription task found to wait for");
+    }
+
+    // Step 2.5: Clean up the transcript listener once transcription has ended, so the
+    // segments transcribed while stopping are kept with the recording
+    {
+        use tauri::Listener;
+        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(listener_id);
+            info!("✅ Transcript-update listener removed");
+        }
     }
 
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
@@ -1171,7 +1173,10 @@ async fn stop_recording_for_session<R: Runtime>(
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
     // Extract all data from manager BEFORE any async operations to avoid Send issues
-    let analytics_data = if let Some(ref manager) = manager_for_cleanup {
+    // Skipped when quitting, so that analytics cannot hold up saving the meeting
+    let analytics_data = if exit_deadline().is_some() {
+        None
+    } else if let Some(ref manager) = manager_for_cleanup {
         let state = manager.get_state();
         let stats = state.get_stats();
 
@@ -1292,6 +1297,18 @@ async fn stop_recording_for_session<R: Runtime>(
 
         if !audio_saved {
             audio_error = save_audio(&mut manager, &app).await;
+        }
+
+        // Quitting: the frontend may not get to save this meeting, so save it here, before
+        // the recording flag clears and lets the quit go on
+        if exit_deadline().is_some() {
+            let segments = manager.get_transcript_segments();
+            let title = meeting_name.clone().unwrap_or_else(|| "New Meeting".to_string());
+            let folder = meeting_folder.as_ref().map(|p| p.to_string_lossy().to_string());
+            match crate::api::api::save_meeting_on_exit(&app, &title, &segments, folder).await {
+                Ok(_) => info!("Meeting saved before quitting; segment_count={}", segments.len()),
+                Err(e) => error!("Failed to save the meeting before quitting: {}", e),
+            }
         }
 
         (meeting_folder, meeting_name)

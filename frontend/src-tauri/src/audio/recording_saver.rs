@@ -54,6 +54,44 @@ pub const RECORDING_FOLDER_ERROR: &str = "Meetily could not create the recording
 /// How long a stop waits for audio already sent to the saver to be written.
 const ACCUMULATION_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A recording's transcript segments and folder, shared with the transcript listener so
+/// that segments transcribed after a stop took the manager still reach transcripts.json
+/// and the meeting saved on quit.
+#[derive(Clone)]
+pub struct TranscriptSink {
+    segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    folder: Option<PathBuf>,
+}
+
+impl TranscriptSink {
+    /// Add or update a structured transcript segment (upserts based on sequence_id)
+    /// Also saves incrementally to disk
+    pub fn add(&self, segment: TranscriptSegment) {
+        if let Ok(mut segments) = self.segments.lock() {
+            // Check if segment with same sequence_id exists (update it)
+            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
+                *existing = segment.clone();
+                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
+                      segment.id, segment.sequence_id, segments.len());
+            } else {
+                // New segment, add it
+                segments.push(segment.clone());
+                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
+                      segment.id, segment.sequence_id, segments.len());
+            }
+        } else {
+            error!("Failed to lock transcript segments for adding segment {}", segment.id);
+        }
+
+        // NEW: Save incrementally to disk
+        if let Some(folder) = &self.folder {
+            if let Err(_) = RecordingSaver::write_transcripts_json(folder, &self.segments) {
+                warn!("Failed to write incremental transcript update");
+            }
+        }
+    }
+}
+
 /// New recording saver using incremental saving strategy
 pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
@@ -104,27 +142,15 @@ impl RecordingSaver {
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
-                *existing = segment.clone();
-                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            }
-        } else {
-            error!("Failed to lock transcript segments for adding segment {}", segment.id);
-        }
+        self.transcript_sink().add(segment);
+    }
 
-        // NEW: Save incrementally to disk
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(_) = self.write_transcripts_json(folder) {
-                warn!("Failed to write incremental transcript update");
-            }
+    /// Where the transcript listener adds segments. It does not depend on the manager
+    /// being in the global state, so segments transcribed after a stop took it are kept.
+    pub fn transcript_sink(&self) -> TranscriptSink {
+        TranscriptSink {
+            segments: self.transcript_segments.clone(),
+            folder: self.meeting_folder.clone(),
         }
     }
 
@@ -298,16 +324,17 @@ impl RecordingSaver {
     }
 
     /// Write transcripts.json to disk (atomic write with temp file and validation)
-    fn write_transcripts_json(&self, folder: &PathBuf) -> Result<()> {
-        // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
-            segments.clone()
+    fn write_transcripts_json(folder: &PathBuf, segments: &Mutex<Vec<TranscriptSegment>>) -> Result<()> {
+        // Hold the lock while writing: the listener and the stop may write at the same time,
+        // and they share the temp file
+        let segments = if let Ok(segments) = segments.lock() {
+            segments
         } else {
             error!("Failed to lock transcript segments for writing");
             return Err(anyhow::anyhow!("Failed to lock transcript segments"));
         };
 
-        info!("Writing {} transcript segments to JSON", segments_clone.len());
+        info!("Writing {} transcript segments to JSON", segments.len());
 
         let transcript_path = folder.join("transcripts.json");
         let temp_path = folder.join(".transcripts.json.tmp");
@@ -315,9 +342,9 @@ impl RecordingSaver {
         // Create JSON structure
         let json = serde_json::json!({
             "version": "1.0",
-            "segments": segments_clone,
+            "segments": *segments,
             "last_updated": chrono::Utc::now().to_rfc3339(),
-            "total_segments": segments_clone.len()
+            "total_segments": segments.len()
         });
 
         // Serialize to pretty JSON string
@@ -347,7 +374,7 @@ impl RecordingSaver {
                 anyhow::anyhow!("Failed to rename transcript file: {}", e)
             })?;
 
-        info!("✅ Successfully wrote transcripts.json with {} segments", segments_clone.len());
+        info!("✅ Successfully wrote transcripts.json with {} segments", segments.len());
         Ok(())
     }
 
@@ -401,7 +428,7 @@ impl RecordingSaver {
 
         // Save final transcripts.json with validation
         if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
+            if let Err(e) = Self::write_transcripts_json(folder, &self.transcript_segments) {
                 error!("Failed to write final transcripts");
                 return Err(format!("Failed to save transcripts: {}", e));
             }
@@ -450,11 +477,6 @@ impl RecordingSaver {
 
         if let Err(e) = app.emit("recording-saved", &save_event) {
             warn!("Failed to emit recording-saved event: {}", e);
-        }
-
-        // Clean up transcript segments
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            segments.clear();
         }
 
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
@@ -520,6 +542,36 @@ mod tests {
         assert!(matches!(saver.audio_saver(), Ok(None)));
         saver.auto_save = true;
         assert!(saver.audio_saver().is_err());
+    }
+
+    #[tokio::test]
+    async fn segments_added_after_the_stop_took_the_manager_are_kept_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        let (_sender, started) = start(&mut saver, false, dir.path().to_path_buf());
+        started.unwrap();
+        // The transcript listener holds a sink, not the manager
+        let sink = saver.transcript_sink();
+        let segment = |sequence_id: u64, text: &str| TranscriptSegment {
+            id: format!("seg_{sequence_id}"),
+            text: text.to_string(),
+            audio_start_time: 0.0,
+            audio_end_time: 1.0,
+            duration: 1.0,
+            display_time: "[00:00]".to_string(),
+            confidence: 1.0,
+            sequence_id,
+        };
+        sink.add(segment(1, "draft"));
+        sink.add(segment(1, "final"));
+        sink.add(segment(2, "later"));
+
+        let texts: Vec<_> = saver.get_transcript_segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, ["final", "later"]);
+        let folder = saver.get_meeting_folder().unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("transcripts.json")).unwrap()).unwrap();
+        assert_eq!(written["total_segments"], 2);
     }
 
     #[tokio::test]
