@@ -148,9 +148,10 @@ Known behavior matrix (user-verified, 2026-08-31):
   the meeting row, that a Dock quit could exit before the audio was written, and that a
   failed stop could leave the app stuck. #44 and #47 fix these.
 - **Independent reviews** (fresh context, given the branch and criteria only) ran on
-  #44, #46 and #47. Each found something the tests had not: #46 a timeline offset
-  counted twice when a VAD session is rebuilt during a flush; #47 a save that used the
-  current recording's id instead of the stopped one's. Both were fixed before merging.
+  #44, #46 and #47. Each found something the tests had not: #44 the gaps that became
+  #47; #46 a timeline offset counted twice when a VAD session is rebuilt during a flush;
+  #47 a save that used the current recording's id instead of the stopped one's. The last
+  two were fixed before merging.
 - **Draft, needs a look in a real menu bar: PR #45** (upstream 421, monochrome template
   tray icon). DMG from run 51693508660.
 
