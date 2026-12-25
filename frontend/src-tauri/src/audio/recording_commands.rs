@@ -104,21 +104,26 @@ impl Drop for StoppingGuard<'_> {
 fn take_for_stop<'a, T>(
     manager: &mut Option<T>,
     stopping: &'a AtomicBool,
-    active: bool,
+    recording: &AtomicBool,
     matches_session: impl FnOnce(&T) -> bool,
-) -> Result<Result<(T, StoppingGuard<'a>), StopOutcome>, String> {
+) -> Result<(T, StoppingGuard<'a>), StopOutcome> {
     if manager.as_ref().is_some_and(|m| !matches_session(m)) {
-        return Ok(Err(StopOutcome::NotActive));
+        return Err(StopOutcome::NotActive);
     }
     if stopping.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Ok(Err(StopOutcome::AlreadyStopping));
+        return Err(StopOutcome::AlreadyStopping);
     }
     let guard = StoppingGuard(stopping);
-    if !active {
-        return Ok(Err(StopOutcome::NotActive));
+    if !recording.load(Ordering::SeqCst) {
+        return Err(StopOutcome::NotActive);
     }
-    let manager = manager.take().ok_or("Active recording has no recording manager")?;
-    Ok(Ok((manager, guard)))
+    manager.take().map(|manager| (manager, guard)).ok_or_else(|| {
+        // An earlier stop took the manager and then failed. Nothing is left to stop, so end
+        // the session instead of refusing every later Stop and Start.
+        warn!("Recording flag was set without a recording manager; clearing it");
+        recording.store(false, Ordering::SeqCst);
+        StopOutcome::NotActive
+    })
 }
 
 /// Shared start-path finalize. Both start commands MUST call this so a new
@@ -134,6 +139,10 @@ fn finalize_recording_start() {
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Folder of the recording the last stop took, so a stop that fails before emitting
+/// `recording-stopped` can still link the saved meeting to its audio.
+static LAST_STOPPED_FOLDER: Mutex<Option<String>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
 static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
@@ -887,9 +896,9 @@ async fn stop_recording_for_session<R: Runtime>(
         let admission = take_for_stop(
             &mut manager,
             &IS_RECORDING_STOPPING,
-            IS_RECORDING.load(Ordering::SeqCst),
+            &IS_RECORDING,
             |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s)),
-        )?;
+        );
         // Manual idle Stop still cancels pending Linux startup; stale automatic Stop must not.
         #[cfg(target_os = "linux")]
         if admission.is_ok() || (expected_session.is_none() && matches!(&admission, Err(StopOutcome::NotActive))) {
@@ -900,6 +909,8 @@ async fn stop_recording_for_session<R: Runtime>(
         }
         match admission {
             Ok((manager, guard)) => {
+                *LAST_STOPPED_FOLDER.lock().unwrap() =
+                    manager.get_meeting_folder().map(|p| p.to_string_lossy().to_string());
                 #[cfg(target_os = "linux")]
                 manager.request_capture_finish();
                 (Some(manager), guard)
@@ -937,14 +948,8 @@ async fn stop_recording_for_session<R: Runtime>(
             info!("✅ Audio streams stopped successfully - no more chunks will be created");
         }
         Err(e) => {
+            // Keep going: returning here would drop the taken manager with its audio unsaved
             error!("❌ Failed to stop audio streams: {}", e);
-            #[cfg(not(target_os = "linux"))]
-            {
-                // The manager has already been taken out of RECORDING_MANAGER, so leaving
-                // IS_RECORDING true would trap subsequent Stop/Start attempts forever.
-                IS_RECORDING.store(false, Ordering::SeqCst);
-                return Err(format!("Failed to stop audio streams: {}", e));
-            }
             #[cfg(target_os = "linux")]
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
@@ -1461,6 +1466,13 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     } else {
         Ok(None)
     }
+}
+
+/// Folder of the most recently stopped recording, for a stop that failed before
+/// `recording-stopped` carried it
+#[tauri::command]
+pub async fn get_last_recording_folder_path() -> Option<String> {
+    LAST_STOPPED_FOLDER.lock().unwrap().clone()
 }
 
 /// Get accumulated transcript segments from current recording session
@@ -2377,9 +2389,9 @@ mod stop_admission_tests {
     fn only_one_stop_takes_the_manager_and_loser_keeps_owner_flag() {
         let stopping = AtomicBool::new(false);
         let mut manager = Some(42);
-        let (value, owner) = take_for_stop(&mut manager, &stopping, true, |_| true).unwrap().unwrap();
+        let (value, owner) = take_for_stop(&mut manager, &stopping, &AtomicBool::new(true), |_| true).unwrap();
         assert_eq!(value, 42);
-        assert!(matches!(take_for_stop(&mut manager, &stopping, true, |_| true).unwrap(), Err(StopOutcome::AlreadyStopping)));
+        assert!(matches!(take_for_stop(&mut manager, &stopping, &AtomicBool::new(true), |_| true), Err(StopOutcome::AlreadyStopping)));
         assert!(stopping.load(Ordering::SeqCst));
         drop(owner);
         assert!(!stopping.load(Ordering::SeqCst));
@@ -2393,7 +2405,7 @@ mod stop_admission_tests {
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..2).map(|_| scope.spawn(|| {
                 barrier.wait();
-                let result = take_for_stop(&mut manager.lock().unwrap(), &stopping, true, |_| true).unwrap();
+                let result = take_for_stop(&mut manager.lock().unwrap(), &stopping, &AtomicBool::new(true), |_| true);
                 barrier.wait();
                 match result {
                     Ok((42, _guard)) => true,
@@ -2415,7 +2427,7 @@ mod stop_admission_tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut manager = Some(42);
-            let (_manager, _guard) = take_for_stop(&mut manager, &worker_stopping, true, |_| true).unwrap().unwrap();
+            let (_manager, _guard) = take_for_stop(&mut manager, &worker_stopping, &AtomicBool::new(true), |_| true).unwrap();
             ready_tx.send(()).unwrap();
             std::future::pending::<()>().await;
         });
@@ -2441,18 +2453,21 @@ mod stop_admission_tests {
     fn stale_and_idle_stops_leave_resources_untouched() {
         let stopping = AtomicBool::new(false);
         let mut manager = Some(42);
-        assert!(matches!(take_for_stop(&mut manager, &stopping, true, |_| false).unwrap(), Err(StopOutcome::NotActive)));
+        assert!(matches!(take_for_stop(&mut manager, &stopping, &AtomicBool::new(true), |_| false), Err(StopOutcome::NotActive)));
         assert_eq!(manager, Some(42));
         assert!(!stopping.load(Ordering::SeqCst));
-        assert!(matches!(take_for_stop(&mut manager, &stopping, false, |_| true).unwrap(), Err(StopOutcome::NotActive)));
+        assert!(matches!(take_for_stop(&mut manager, &stopping, &AtomicBool::new(false), |_| true), Err(StopOutcome::NotActive)));
         assert_eq!(manager, Some(42));
     }
 
+    // Formerly asserted an error, which left the flag set and blocked every later Stop and Start
     #[test]
-    fn missing_active_manager_is_an_error_and_releases_claim() {
+    fn missing_active_manager_ends_the_session_and_releases_claim() {
         let stopping = AtomicBool::new(false);
+        let recording = AtomicBool::new(true);
         let mut manager: Option<i32> = None;
-        assert!(take_for_stop(&mut manager, &stopping, true, |_| true).is_err());
+        assert!(matches!(take_for_stop(&mut manager, &stopping, &recording, |_| true), Err(StopOutcome::NotActive)));
+        assert!(!recording.load(Ordering::SeqCst));
         assert!(!stopping.load(Ordering::SeqCst));
     }
 }

@@ -198,7 +198,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       toast.error(stillRecording ? 'Could not stop recording' : 'Recording stopped with an error', {
         description: error instanceof Error ? error.message : String(error),
       });
-      if (!stillRecording) onRecordingStop(true);
+      if (!stillRecording) {
+        // recording-stopped may not have carried the folder: link the meeting to its audio
+        const folderPath = await invoke<string | null>('get_last_recording_folder_path').catch(() => null);
+        if (folderPath) sessionStorage.setItem('last_recording_folder_path', folderPath);
+        onRecordingStop(true);
+      }
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
