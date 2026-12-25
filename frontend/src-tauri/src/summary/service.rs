@@ -547,6 +547,29 @@ impl SummaryService {
             }),
         };
 
+        let (meeting_title, meeting_start) =
+            match MeetingsRepository::get_meeting_metadata(&pool, &meeting_id).await {
+                Ok(Some(meeting)) => (
+                    meeting.title,
+                    Some(
+                        meeting
+                            .created_at
+                            .0
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string(),
+                    ),
+                ),
+                Ok(None) => (String::new(), None),
+                Err(e) => {
+                    warn!(
+                        "Failed to read meeting row for summary metadata (meeting_id={}): {}",
+                        meeting_id, e
+                    );
+                    (String::new(), None)
+                }
+            };
+
         let client = crate::summary::llm_client::llm_http_client();
         let result = generate_meeting_summary(
             &client,
@@ -568,6 +591,8 @@ impl SummaryService {
             summary_language.as_deref(),
             detected_summary_language.as_deref(),
             cached_english.as_deref(),
+            &meeting_title,
+            meeting_start.as_deref(),
         )
         .await;
 
