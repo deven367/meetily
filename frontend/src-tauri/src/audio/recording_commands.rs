@@ -1086,99 +1086,6 @@ async fn stop_recording_for_session<R: Runtime>(
         save_for_exit(manager_for_cleanup.as_mut(), &app, &mut audio_saved, &mut audio_error, &mut meeting_saved).await;
     }
 
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "unloading_model",
-            "message": "Unloading speech recognition model...",
-            "progress": 70
-        }),
-    );
-
-    info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
-
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
-
-    match config.as_deref() {
-        Some("parakeet") => {
-            info!("🦜 Unloading Parakeet model...");
-            let engine_clone = {
-                let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Parakeet model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Parakeet model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Parakeet engine found to unload model");
-            }
-        }
-        Some("openai") | Some("openrouter") | Some("deepgram") | Some("elevenLabs") | Some("groq") => {
-            // Cloud providers never load a local model; nothing to unload.
-            info!("☁️ Cloud transcription provider has no local model to unload");
-        }
-        _ => {
-            // Default to Whisper
-            info!("🎤 Unloading Whisper model...");
-            let engine_clone = {
-                let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Whisper model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Whisper model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Whisper engine found to unload model");
-            }
-        }
-    }
-
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
     // Extract all data from manager BEFORE any async operations to avoid Send issues
     // Skipped when quitting, so that analytics cannot hold up saving the meeting
@@ -1202,87 +1109,14 @@ async fn stop_recording_for_session<R: Runtime>(
         None
     };
 
-    // Now perform async analytics tracking without holding manager reference
-    if let Some((total_duration, active_duration, pause_duration, transcript_segments_count, had_fatal_error, mic_device_name, sys_device_name, chunks_processed)) = analytics_data {
-        info!("📊 Collecting analytics for meeting end");
-
-        // Helper function to classify device type from device name (privacy-safe)
-        fn classify_device_type(device_name: &str) -> &'static str {
-            let name_lower = device_name.to_lowercase();
-            // Check for Bluetooth keywords
-            if name_lower.contains("bluetooth")
-                || name_lower.contains("airpods")
-                || name_lower.contains("beats")
-                || name_lower.contains("headphones")
-                || name_lower.contains("bt ")
-                || name_lower.contains("wireless") {
-                "Bluetooth"
-            } else {
-                "Wired"
-            }
-        }
-
-        // Get transcription model info (already loaded above for model unload)
-        let transcription_config = match crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => Some((config.provider, config.model)),
-            _ => None,
-        };
-
-        let (transcription_provider, transcription_model) = transcription_config
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-        // Get summary model info from API
-        let summary_config = match crate::api::api::api_get_model_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => Some((config.provider, config.model)),
-            _ => None,
-        };
-
-        let (summary_provider, summary_model) = summary_config
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-        // Classify device types (privacy-safe)
-        let microphone_device_type = mic_device_name
-            .as_ref()
-            .map(|name| classify_device_type(name))
-            .unwrap_or("Unknown");
-
-        let system_audio_device_type = sys_device_name
-            .as_ref()
-            .map(|name| classify_device_type(name))
-            .unwrap_or("Unknown");
-
-        // Track meeting ended event with privacy-safe data
-        match crate::analytics::commands::track_meeting_ended(
-            transcription_provider.clone(),
-            transcription_model.clone(),
-            summary_provider.clone(),
-            summary_model.clone(),
-            total_duration,
-            active_duration,
-            pause_duration,
-            microphone_device_type.to_string(),
-            system_audio_device_type.to_string(),
-            chunks_processed,
-            transcript_segments_count,
-            had_fatal_error,
-        )
-        .await
-        {
-            Ok(_) => info!("✅ Analytics tracked successfully for meeting end"),
-            Err(e) => warn!("⚠️ Failed to track analytics: {}", e),
-        }
+    // Steps 3 and 3.5 run as a task that a stop waits for, unless a quit is pending or
+    // begins meanwhile: then the stop saves what it must and leaves them running
+    let trailing = tokio::spawn(unload_model_and_track_meeting(app.clone(), analytics_data));
+    if !wait_unless_quitting(trailing, || exit_deadline().is_some()).await {
+        info!("Quitting: not waiting for the model unload and analytics");
+    }
+    if exit_deadline().is_some() {
+        save_for_exit(manager_for_cleanup.as_mut(), &app, &mut audio_saved, &mut audio_error, &mut meeting_saved).await;
     }
 
     // Step 4: Finalize recording state and cleanup resources safely
@@ -1400,6 +1234,14 @@ async fn wait_for_transcription(
     }
 }
 
+/// Wait for `task` without a time limit, unless `quitting()` is or turns true: a quit does
+/// not wait for it. Returns whether it finished.
+async fn wait_unless_quitting(task: JoinHandle<()>, quitting: impl Fn() -> bool) -> bool {
+    // The deadline stays one second ahead, so only a quit ends the wait early
+    let never = || std::time::Instant::now() + std::time::Duration::from_secs(1);
+    wait_for_transcription(task, never, quitting).await.is_none()
+}
+
 /// Quitting: save the recording's audio, then its meeting, each at most once.
 async fn save_for_exit<R: Runtime>(
     manager: Option<&mut RecordingManager>,
@@ -1424,6 +1266,189 @@ async fn save_for_exit<R: Runtime>(
         }
     }
 }
+
+/// Stop steps 3 and 3.5: unload the transcription model, then report the meeting's end
+/// (`analytics_data` is None when quitting).
+async fn unload_model_and_track_meeting<R: Runtime>(app: AppHandle<R>, analytics_data: Option<MeetingEndStats>) {
+    // Step 3: Now safely unload Whisper model after ALL chunks are processed
+    let _ = app.emit(
+        "recording-shutdown-progress",
+        serde_json::json!({
+            "stage": "unloading_model",
+            "message": "Unloading speech recognition model...",
+            "progress": 70
+        }),
+    );
+
+    info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
+
+    // Determine which provider was used and unload the appropriate model (with timeout)
+    let config = match tokio::time::timeout(
+        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
+        crate::api::api::api_get_transcript_config(
+            app.clone(),
+            app.clone().state(),
+            None,
+        )
+    )
+    .await
+    {
+        Ok(Ok(Some(config))) => Some(config.provider),
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => {
+            warn!("⚠️ Failed to get transcript config: {:?}", e);
+            None
+        }
+        Err(_) => {
+            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
+            None
+        }
+    };
+
+    match config.as_deref() {
+        Some("parakeet") => {
+            info!("🦜 Unloading Parakeet model...");
+            let engine_clone = {
+                let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                    .lock()
+                    .unwrap();
+                engine_guard.as_ref().cloned()
+            };
+
+            if let Some(engine) = engine_clone {
+                let current_model = engine
+                    .get_current_model()
+                    .await
+                    .unwrap_or_else(|| "unknown".to_string());
+                info!("Current Parakeet model before unload: '{}'", current_model);
+
+                if engine.unload_model().await {
+                    info!("✅ Parakeet model '{}' unloaded successfully", current_model);
+                } else {
+                    warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
+                }
+            } else {
+                warn!("⚠️ No Parakeet engine found to unload model");
+            }
+        }
+        Some("openai") | Some("openrouter") | Some("deepgram") | Some("elevenLabs") | Some("groq") => {
+            // Cloud providers never load a local model; nothing to unload.
+            info!("☁️ Cloud transcription provider has no local model to unload");
+        }
+        _ => {
+            // Default to Whisper
+            info!("🎤 Unloading Whisper model...");
+            let engine_clone = {
+                let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
+                    .lock()
+                    .unwrap();
+                engine_guard.as_ref().cloned()
+            };
+
+            if let Some(engine) = engine_clone {
+                let current_model = engine
+                    .get_current_model()
+                    .await
+                    .unwrap_or_else(|| "unknown".to_string());
+                info!("Current Whisper model before unload: '{}'", current_model);
+
+                if engine.unload_model().await {
+                    info!("✅ Whisper model '{}' unloaded successfully", current_model);
+                } else {
+                    warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
+                }
+            } else {
+                warn!("⚠️ No Whisper engine found to unload model");
+            }
+        }
+    }
+
+    // Now perform async analytics tracking without holding manager reference
+    if let Some((total_duration, active_duration, pause_duration, transcript_segments_count, had_fatal_error, mic_device_name, sys_device_name, chunks_processed)) = analytics_data {
+        info!("📊 Collecting analytics for meeting end");
+
+        // Helper function to classify device type from device name (privacy-safe)
+        fn classify_device_type(device_name: &str) -> &'static str {
+            let name_lower = device_name.to_lowercase();
+            // Check for Bluetooth keywords
+            if name_lower.contains("bluetooth")
+                || name_lower.contains("airpods")
+                || name_lower.contains("beats")
+                || name_lower.contains("headphones")
+                || name_lower.contains("bt ")
+                || name_lower.contains("wireless") {
+                "Bluetooth"
+            } else {
+                "Wired"
+            }
+        }
+
+        // Get transcription model info (already loaded above for model unload)
+        let transcription_config = match crate::api::api::api_get_transcript_config(
+            app.clone(),
+            app.clone().state(),
+            None,
+        )
+        .await
+        {
+            Ok(Some(config)) => Some((config.provider, config.model)),
+            _ => None,
+        };
+
+        let (transcription_provider, transcription_model) = transcription_config
+            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+
+        // Get summary model info from API
+        let summary_config = match crate::api::api::api_get_model_config(
+            app.clone(),
+            app.clone().state(),
+            None,
+        )
+        .await
+        {
+            Ok(Some(config)) => Some((config.provider, config.model)),
+            _ => None,
+        };
+
+        let (summary_provider, summary_model) = summary_config
+            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+
+        // Classify device types (privacy-safe)
+        let microphone_device_type = mic_device_name
+            .as_ref()
+            .map(|name| classify_device_type(name))
+            .unwrap_or("Unknown");
+
+        let system_audio_device_type = sys_device_name
+            .as_ref()
+            .map(|name| classify_device_type(name))
+            .unwrap_or("Unknown");
+
+        // Track meeting ended event with privacy-safe data
+        match crate::analytics::commands::track_meeting_ended(
+            transcription_provider.clone(),
+            transcription_model.clone(),
+            summary_provider.clone(),
+            summary_model.clone(),
+            total_duration,
+            active_duration,
+            pause_duration,
+            microphone_device_type.to_string(),
+            system_audio_device_type.to_string(),
+            chunks_processed,
+            transcript_segments_count,
+            had_fatal_error,
+        )
+        .await
+        {
+            Ok(_) => info!("✅ Analytics tracked successfully for meeting end"),
+            Err(e) => warn!("⚠️ Failed to track analytics: {}", e),
+        }
+    }
+}
+
+/// Durations, segment and chunk counts, fatal error and device names of a stopped recording
+type MeetingEndStats = (Option<f64>, f64, f64, u64, bool, Option<String>, Option<String>, u64);
 
 /// Finalize the recording's audio file. The stop goes on either way, since the transcript
 /// is saved separately; returns the message to show when the audio could not be saved.
@@ -2589,7 +2614,7 @@ mod stop_admission_tests {
 
 #[cfg(test)]
 mod exit_stop_tests {
-    use super::{exit_deadline_after, wait_for_transcription, EXIT_RESERVE};
+    use super::{exit_deadline_after, wait_for_transcription, wait_unless_quitting, EXIT_RESERVE};
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
     use std::time::{Duration, Instant};
 
@@ -2646,6 +2671,33 @@ mod exit_stop_tests {
             .expect("the wait kept the old deadline");
         assert!(started.elapsed() < Duration::from_secs(1));
         running.expect("the running task is handed back").abort();
+    }
+
+    #[tokio::test]
+    async fn steps_after_transcription_are_waited_for_unless_quitting() {
+        // No time limit of its own: a step longer than the deadline's one-second lead is awaited
+        let slow = tokio::spawn(tokio::time::sleep(Duration::from_millis(1500)));
+        assert!(wait_unless_quitting(slow, || false).await);
+
+        // A quit already pending does not wait at all
+        let started = Instant::now();
+        assert!(!wait_unless_quitting(tokio::spawn(std::future::pending::<()>()), || true).await);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        // A quit that begins during them ends the wait
+        let quitting = Arc::new(AtomicBool::new(false));
+        let flag = quitting.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let waiting = wait_unless_quitting(tokio::spawn(std::future::pending::<()>()), || {
+            quitting.load(Ordering::SeqCst)
+        });
+        let finished = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("the wait ignored the quit");
+        assert!(!finished);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
