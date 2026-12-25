@@ -9,8 +9,9 @@ use std::time::Duration;
 const VAD_SAMPLE_RATE: u32 = 16000;
 
 /// Longest segment the live processor holds open (#756). Speech that never pauses
-/// long enough for the VAD to end it is cut at this length, so a transcript still
-/// appears at least every 20 s. That stays inside Whisper's 30 s window and under the
+/// long enough for the VAD to end it is cut at this length (after a pause in
+/// progress, at most the redemption time later), so a transcript still appears about
+/// every 20 s. That stays inside Whisper's 30 s window and under the
 /// batch paths' 25 s split, the range every engine here handles well.
 const MAX_LIVE_SEGMENT_SAMPLES: usize = 20 * VAD_SAMPLE_RATE as usize;
 /// A forced cut goes in the quietest 30 ms frame of the last tenth of the limit, so a
@@ -125,20 +126,15 @@ impl ContinuousVadProcessor {
         };
 
         self.buffer.extend_from_slice(&resampled_audio);
-        let mut completed_segments = Vec::new();
 
         // Process complete 30ms chunks (480 samples at 16kHz)
         while self.buffer.len() >= self.chunk_size {
             let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
+            // On an error the segments completed so far stay queued for the next call
             self.process_chunk(&chunk)?;
-
-            // Extract any completed speech segments
-            while let Some(segment) = self.speech_segments.pop_front() {
-                completed_segments.push(segment);
-            }
         }
 
-        Ok(completed_segments)
+        Ok(self.speech_segments.drain(..).collect())
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -195,10 +191,14 @@ impl ContinuousVadProcessor {
     /// its timestamps continue on the same timeline.
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
         let consumed_samples = self.processed_samples + self.buffer.len();
+        // Taken before the flush: a session rebuilt while flushing moves its skipped
+        // samples into the offset itself, and adding them again would shift every
+        // later timestamp.
+        let timeline_end = self.timeline_offset_samples + consumed_samples;
         let segments = self.flush_session();
         if consumed_samples > 0 {
             self.session_ended = true;
-            self.timeline_offset_samples += consumed_samples;
+            self.timeline_offset_samples = timeline_end;
             self.buffer.clear();
             self.in_speech = false;
             self.processed_samples = 0;
@@ -346,10 +346,14 @@ impl ContinuousVadProcessor {
 
         // Before this chunk would take the open speech past the limit; checked here so
         // the cut only ever sees audio already processed, never the flush's padding.
+        // Not during a pause: the cut would land in it and leave the silence after it
+        // as a segment of its own. The pause either ends the speech or is over within
+        // the redemption time, and the cut then lands inside it.
         if self.cut_long_speech
             && self.in_speech
-            && self.processed_samples + chunk.len() - self.segment_start_sample
+            && (self.processed_samples + chunk.len()).saturating_sub(self.segment_start_sample)
                 > MAX_LIVE_SEGMENT_SAMPLES
+            && self.session.current_silence_samples() == 0
         {
             // A failed cut must not keep this chunk from the VAD: every later chunk would
             // fail the same way and the utterance could never end.
@@ -1014,6 +1018,27 @@ pub(super) mod tests {
         assert!((segments[0].end_timestamp_ms - 10_000.0).abs() < 1e-6, "{}", segments[0].end_timestamp_ms);
         let start = ((segments[0].start_timestamp_ms - 4000.0) * 16.0).round() as usize;
         assert!(segments[0].samples[..] == audio[start..], "segment is not where its timestamps say");
+    }
+
+    #[test]
+    fn session_rebuilt_during_a_flush_counts_its_skipped_audio_once() {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        assert!(processor.process_audio(&[0.0; 16_000]).unwrap().is_empty());
+        assert!(processor.flush().unwrap().is_empty());
+        // As left by a failed rebuild that is two chunks from its retry
+        processor.session_retry_wait = Some(2);
+        // Two skipped chunks and 100 samples that the flush pads and rebuilds on
+        assert!(processor.process_audio(&[0.0; 1060]).unwrap().is_empty());
+        assert!(processor.flush().unwrap().is_empty());
+        assert!(processor.session_retry_wait.is_none(), "the flush did not rebuild the session");
+
+        let mut audio = vec![0.0; 16_000];
+        audio.extend(generate_sustained_vowel(3.0, 16000));
+        let mut segments = processor.process_audio(&audio).unwrap();
+        segments.extend(processor.flush().unwrap());
+        assert_eq!(segments.len(), 1);
+        let expected_end_ms = (16_000 + 1060 + 64_000) as f64 / 16.0;
+        assert!((segments[0].end_timestamp_ms - expected_end_ms).abs() < 1e-6, "{}", segments[0].end_timestamp_ms);
     }
 
     /// #756: speech that never pauses comes out in segments of at most the limit while
