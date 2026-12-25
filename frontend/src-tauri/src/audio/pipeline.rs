@@ -1690,7 +1690,7 @@ mod arrival_mixing_tests {
     }
 
     #[test]
-    fn gap_shorter_than_the_stall_limit_does_not_leave_a_permanent_offset() {
+    fn gap_longer_than_the_jitter_limit_is_filled_with_silence() {
         let mut ring = ArrivalRingBuffer::new(48000);
         ring.add_samples(DeviceType::Microphone, vec![1.0; 480]);
         ring.add_samples(DeviceType::System, vec![2.0; 480]);
