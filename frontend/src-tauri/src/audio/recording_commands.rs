@@ -1078,6 +1078,14 @@ async fn stop_recording_for_session<R: Runtime>(
         }
     }
 
+    // Quitting: save the audio and the meeting now, before the steps below, which can wait
+    // behind a chunk still in inference. With the transcript listener gone, segments
+    // transcribed from here on no longer reach the recording.
+    let mut meeting_saved = false;
+    if exit_deadline().is_some() {
+        save_for_exit(manager_for_cleanup.as_mut(), &app, &mut audio_saved, &mut audio_error, &mut meeting_saved).await;
+    }
+
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -1297,18 +1305,13 @@ async fn stop_recording_for_session<R: Runtime>(
 
         if !audio_saved {
             audio_error = save_audio(&mut manager, &app).await;
+            audio_saved = true;
         }
 
         // Quitting: the frontend may not get to save this meeting, so save it here, before
         // the recording flag clears and lets the quit go on
         if exit_deadline().is_some() {
-            let segments = manager.get_transcript_segments();
-            let title = meeting_name.clone().unwrap_or_else(|| "New Meeting".to_string());
-            let folder = meeting_folder.as_ref().map(|p| p.to_string_lossy().to_string());
-            match crate::api::api::save_meeting_on_exit(&app, &title, &segments, folder).await {
-                Ok(_) => info!("Meeting saved before quitting; segment_count={}", segments.len()),
-                Err(e) => error!("Failed to save the meeting before quitting: {}", e),
-            }
+            save_for_exit(Some(&mut manager), &app, &mut audio_saved, &mut audio_error, &mut meeting_saved).await;
         }
 
         (meeting_folder, meeting_name)
@@ -1393,6 +1396,31 @@ async fn wait_for_transcription(
                 return None;
             }
             Err(_) => {}
+        }
+    }
+}
+
+/// Quitting: save the recording's audio, then its meeting, each at most once.
+async fn save_for_exit<R: Runtime>(
+    manager: Option<&mut RecordingManager>,
+    app: &AppHandle<R>,
+    audio_saved: &mut bool,
+    audio_error: &mut Option<String>,
+    meeting_saved: &mut bool,
+) {
+    let Some(manager) = manager else { return };
+    if !*audio_saved {
+        *audio_error = save_audio(manager, app).await;
+        *audio_saved = true;
+    }
+    if !*meeting_saved {
+        *meeting_saved = true;
+        let segments = manager.get_transcript_segments();
+        let title = manager.get_meeting_name().unwrap_or_else(|| "New Meeting".to_string());
+        let folder = manager.get_meeting_folder().map(|p| p.to_string_lossy().to_string());
+        match crate::api::api::save_meeting_on_exit(app, &title, &segments, folder).await {
+            Ok(_) => info!("Meeting saved before quitting; segment_count={}", segments.len()),
+            Err(e) => error!("Failed to save the meeting before quitting: {}", e),
         }
     }
 }
