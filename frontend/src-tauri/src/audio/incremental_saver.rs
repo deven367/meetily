@@ -218,6 +218,11 @@ impl IncrementalAudioSaver {
         &self.meeting_folder
     }
 
+    #[cfg(test)]
+    pub(super) fn buffered_samples(&self) -> usize {
+        self.checkpoint_buffer.iter().map(|c| c.data.len()).sum()
+    }
+
     /// Get current checkpoint count
     pub fn get_checkpoint_count(&self) -> u32 {
         self.checkpoint_count

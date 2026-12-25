@@ -175,6 +175,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
           console.log('[RecordingStateContext] Recording stopped event:', payload);
+          if (payload.audio_error) {
+            toast.error('The audio recording could not be saved', {
+              description: `${payload.audio_error} The transcript is still saved.`,
+              duration: 10000,
+            });
+          }
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
             // This ensures smooth UI transition for tray/keyboard stops
