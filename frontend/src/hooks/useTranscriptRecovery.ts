@@ -43,14 +43,15 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     try {
       const unsavedMeetings = await indexedDBService.getAllMeetings();
 
-      // A meeting saved by the app while it quit is already in the list: mark it saved
-      // instead of offering it for recovery, which would add it a second time
-      const savedFolders = new Set(
-        (await storageService.getMeetings().catch(() => [])).map(m => m.folder_path).filter(Boolean)
-      );
+      // A meeting saved by the app while it quit is already in the list (under the recording's
+      // meeting id, or its folder): mark it saved instead of offering it for recovery, which
+      // would add it a second time
+      const savedMeetings = await storageService.getMeetings().catch(() => []);
+      const savedIds = new Set(savedMeetings.map(m => m.id));
+      const savedFolders = new Set(savedMeetings.map(m => m.folder_path).filter(Boolean));
       const meetings: MeetingMetadata[] = [];
       for (const meeting of unsavedMeetings) {
-        if (meeting.folderPath && savedFolders.has(meeting.folderPath)) {
+        if (savedIds.has(meeting.meetingId) || (meeting.folderPath && savedFolders.has(meeting.folderPath))) {
           await indexedDBService.markMeetingSaved(meeting.meetingId)
             .catch(error => console.warn('Failed to mark meeting as saved:', error));
         } else {
