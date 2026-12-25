@@ -69,6 +69,7 @@ Local transcription (Whisper / Parakeet) stays the default. To use a cloud model
 - Onboarding can skip the 2.6 GB built-in summary model when you plan to use your own provider ([#899](https://github.com/Zackriya-Solutions/meetily/issues/899)).
 - The transcript can be saved as a `.txt` or `.md` file, not only copied ([#441](https://github.com/Zackriya-Solutions/meetily/issues/441)).
 - Automatic meeting titles use one local-time format ([#807](https://github.com/Zackriya-Solutions/meetily/issues/807)).
+- The macOS menu-bar icon is a monochrome image that follows the light or dark menu bar, instead of the full-colour app icon ([#421](https://github.com/Zackriya-Solutions/meetily/issues/421)).
 
 ### Build
 
