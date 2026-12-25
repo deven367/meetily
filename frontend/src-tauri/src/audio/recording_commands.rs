@@ -1234,6 +1234,7 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Perform final cleanup with the manager if available
+    let mut audio_error = None;
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
@@ -1241,22 +1242,7 @@ async fn stop_recording_for_session<R: Runtime>(
         let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
 
-        match tokio::time::timeout(
-            tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
-            manager.save_recording_only(&app)
-        ).await {
-            Ok(Ok(_)) => {
-                info!("Recording data saved successfully during cleanup");
-            }
-            Ok(Err(_)) => {
-                warn!("Recording cleanup failed; transcripts preserved");
-                // Don't fail shutdown - transcripts are already preserved
-            }
-            Err(_) => {
-                warn!("⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown");
-                // Don't fail shutdown - transcripts are already preserved
-            }
-        }
+        audio_error = save_audio(&mut manager, &app).await;
 
         (meeting_folder, meeting_name)
     } else {
@@ -1305,7 +1291,9 @@ async fn stop_recording_for_session<R: Runtime>(
         serde_json::json!({
             "message": "Recording stopped - frontend will save after all transcripts received",
             "folder_path": folder_path_str,
-            "meeting_name": meeting_name_str
+            "meeting_name": meeting_name_str,
+            // Set when the audio could not be saved; null also when auto-save is off
+            "audio_error": audio_error
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -1315,6 +1303,30 @@ async fn stop_recording_for_session<R: Runtime>(
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Stopped)
+}
+
+/// Finalize the recording's audio file. The stop goes on either way, since the transcript
+/// is saved separately; returns the message to show when the audio could not be saved.
+async fn save_audio<R: Runtime>(manager: &mut RecordingManager, app: &AppHandle<R>) -> Option<String> {
+    match tokio::time::timeout(
+        tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
+        manager.save_recording_only(app),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            info!("Recording data saved successfully during cleanup");
+            None
+        }
+        Ok(Err(e)) => {
+            warn!("Recording audio was not saved; transcripts preserved");
+            Some(e.to_string())
+        }
+        Err(_) => {
+            warn!("⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown");
+            Some("Saving the audio took longer than 5 minutes and was stopped.".to_string())
+        }
+    }
 }
 
 /// Check if recording is active
