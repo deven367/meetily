@@ -20,8 +20,8 @@ use super::vad::{ContinuousVadProcessor};
 /// length. The live path cannot: with continuous audio (e.g. a podcast played
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
-/// accumulated-speech-buffer warning threshold. Bounded live segmentation
-/// during continuous speech is tracked separately in #756.
+/// accumulated-speech-buffer warning threshold. Speech that never pauses for
+/// 500ms is bounded separately, by the forced cut in `vad.rs` (#756).
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1130,8 +1130,8 @@ impl AudioPipeline {
         // batch value (2000ms, `import.rs`/`retranscription.rs`) was tried here
         // first, but under continuous system audio it kept a VAD segment open
         // indefinitely and withheld live transcript emission, so live and batch
-        // deliberately diverge. Bounded live segments under continuous speech
-        // are tracked in #756.
+        // deliberately diverge. Speech that never pauses is bounded by the
+        // forced cut in `vad.rs` (#756).
         let vad_processor =
             ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(

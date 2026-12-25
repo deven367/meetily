@@ -351,7 +351,13 @@ impl ContinuousVadProcessor {
             && self.processed_samples + chunk.len() - self.segment_start_sample
                 > MAX_LIVE_SEGMENT_SAMPLES
         {
-            self.cut_open_speech()?;
+            // A failed cut must not keep this chunk from the VAD: every later chunk would
+            // fail the same way and the utterance could never end.
+            // ponytail: gives up cutting for the rest of the recording after one failure.
+            if let Err(e) = self.cut_open_speech() {
+                warn!("VAD could not cut long speech; segments stay open until a pause: {}", e);
+                self.cut_long_speech = false;
+            }
         }
 
         let transitions = self.session.process(chunk).context("VAD processing failed")?;
