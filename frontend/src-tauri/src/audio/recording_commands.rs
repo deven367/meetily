@@ -1177,6 +1177,9 @@ async fn stop_recording_for_session<R: Runtime>(
         (None, None)
     };
 
+    // Read before the flag clears: from then on a new recording can start and replace it
+    let stopped_meeting_id = meeting_id();
+
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
     IS_RECORDING.store(false, Ordering::SeqCst);
@@ -1219,6 +1222,8 @@ async fn stop_recording_for_session<R: Runtime>(
             "message": "Recording stopped - frontend will save after all transcripts received",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
+            // The id every save of this recording's meeting must use
+            "meeting_id": stopped_meeting_id,
             // Set when the audio could not be saved; null also when auto-save is off
             "audio_error": audio_error
         }),

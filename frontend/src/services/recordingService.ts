@@ -23,6 +23,7 @@ export interface RecordingStoppedPayload {
   folder_path?: string;
   meeting_name?: string;
   audio_error?: string | null; // set when the audio file could not be saved
+  meeting_id?: string | null; // id every save of this recording's meeting uses
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case
