@@ -16,6 +16,9 @@ const MAX_LIVE_SEGMENT_SAMPLES: usize = 20 * VAD_SAMPLE_RATE as usize;
 /// A forced cut goes in the quietest 30 ms frame of the last tenth of the limit, so a
 /// cut segment is 18-20 s long and is less likely to split a word.
 const CUT_SEARCH_SAMPLES: usize = MAX_LIVE_SEGMENT_SAMPLES / 10;
+/// After a failed session rebuild, chunks (30 ms each, ~5 s) to skip before trying
+/// again, so a failure costs one model load per 5 s rather than one per chunk.
+const SESSION_RETRY_CHUNKS: usize = 5_000 / 30;
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -32,6 +35,8 @@ pub struct ContinuousVadProcessor {
     session: VadSession,
     /// The session ended with a flush; the next chunk needs a new one.
     session_ended: bool,
+    /// Set once building that new session has failed: chunks left before the retry.
+    session_retry_wait: Option<usize>,
     /// Samples consumed by ended sessions. Sessions count from zero, so this
     /// turns their timestamps into positions on the continuous timeline.
     timeline_offset_samples: usize,
@@ -94,6 +99,7 @@ impl ContinuousVadProcessor {
             config,
             session,
             session_ended: false,
+            session_retry_wait: None,
             timeline_offset_samples: 0,
             chunk_size: vad_chunk_size,
             sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
@@ -309,10 +315,33 @@ impl ContinuousVadProcessor {
     fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
         // Created here rather than in flush(), so stopping never loads a model
         // that will not be used.
+        // Until one is built, chunks are skipped but still counted on the timeline; the
+        // recording does not go through here.
         if self.session_ended {
-            self.session = VadSession::new(self.config)
-                .map_err(|e| anyhow!("Failed to create VAD session: {:?}", e))?;
-            self.session_ended = false;
+            if let Some(wait) = self.session_retry_wait.filter(|wait| *wait > 0) {
+                self.session_retry_wait = Some(wait - 1);
+                self.processed_samples += chunk.len();
+                return Ok(());
+            }
+            match VadSession::new(self.config) {
+                Ok(session) => {
+                    if self.session_retry_wait.take().is_some() {
+                        info!("VAD session created after an earlier failure; live transcription resumed");
+                    }
+                    self.session = session;
+                    self.session_ended = false;
+                    self.timeline_offset_samples += self.processed_samples;
+                    self.processed_samples = 0;
+                }
+                Err(e) => {
+                    if self.session_retry_wait.is_none() {
+                        warn!("Failed to create VAD session, live transcription paused; retrying every 5s: {:?}", e);
+                    }
+                    self.session_retry_wait = Some(SESSION_RETRY_CHUNKS);
+                    self.processed_samples += chunk.len();
+                    return Err(anyhow!("Failed to create VAD session: {:?}", e));
+                }
+            }
         }
 
         // Before this chunk would take the open speech past the limit; checked here so
@@ -955,6 +984,30 @@ pub(super) mod tests {
             "segments must hold the audio from {start} exactly once ({} samples)",
             joined.len()
         );
+    }
+
+    /// While a session cannot be built, chunks are skipped without retrying each one,
+    /// and the session built later keeps its speech on the recording timeline.
+    #[test]
+    fn failed_session_rebuild_waits_between_attempts_and_keeps_the_timeline() {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        assert!(processor.process_audio(&[0.0; 16_000]).unwrap().is_empty());
+        assert!(processor.flush().unwrap().is_empty());
+        // As left by a failed rebuild
+        processor.session_retry_wait = Some(SESSION_RETRY_CHUNKS);
+
+        assert!(processor.process_audio(&[0.0; 48_000]).unwrap().is_empty());
+        assert!(processor.session_ended, "rebuild retried before its wait was over");
+
+        let mut audio = vec![0.0; 48_000];
+        audio.extend(generate_sustained_vowel(3.0, 16000));
+        let mut segments = processor.process_audio(&audio).unwrap();
+        segments.extend(processor.flush().unwrap());
+        assert!(processor.session_retry_wait.is_none());
+        assert_eq!(segments.len(), 1);
+        assert!((segments[0].end_timestamp_ms - 10_000.0).abs() < 1e-6, "{}", segments[0].end_timestamp_ms);
+        let start = ((segments[0].start_timestamp_ms - 4000.0) * 16.0).round() as usize;
+        assert!(segments[0].samples[..] == audio[start..], "segment is not where its timestamps say");
     }
 
     /// #756: speech that never pauses comes out in segments of at most the limit while
