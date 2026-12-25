@@ -117,9 +117,9 @@ Known behavior matrix (user-verified, 2026-08-31):
 
 ## Current state (2026-12-24, late)
 
-- `main` is upstream v0.5.1 plus the fork, through PR #49. Everything below is verified by
+- `main` is upstream v0.5.1 plus the fork, through PR #49, plus #45. Everything below is verified by
   unit tests, type checks and the macOS CI build only: **nothing merged on 2026-12-24 has
-  been tried in the running app.** Test counts on `main` after #49: 426 on Linux, 363 on
+  been tried in the running app.** Test counts on `main` after #49 and #45: 426 on Linux, 363 on
   macOS (the Linux count includes Linux-only tests). A manual checklist is at the end of
   this section.
 - Merged 2026-12-24 (numbers after "upstream" are upstream issues):
@@ -149,6 +149,9 @@ Known behavior matrix (user-verified, 2026-08-31):
     `isFinishingRecording`; the tray asks the page before reloading and the page calls
     the new `refresh_tray_menu` command when it refuses); `transcript_incomplete` on
     `recording-stopped` when the end of the transcript was lost (775).
+  - #45 macOS menu-bar icon as a monochrome template image that follows the light or
+    dark menu bar (421): the pencil mascot at 22x36 px, embedded as raw RGBA with a
+    build-time size check. Windows and Linux keep the app icon.
 - **Audit of #36/#37 (2026-12-24)** found that quitting during a recording never wrote
   the meeting row, that a Dock quit could exit before the audio was written, and that a
   failed stop could leave the app stuck. #44 and #47 fix these.
@@ -157,15 +160,17 @@ Known behavior matrix (user-verified, 2026-08-31):
   #47; #46 a timeline offset counted twice when a VAD session is rebuilt during a flush;
   #47 a save that used the current recording's id instead of the stopped one's. The last
   two were fixed before merging.
-- **Draft, needs a look in a real menu bar: PR #45** (upstream 421, monochrome template
-  tray icon). DMG from run 51693508660.
+- **#45 has not been seen in a real menu bar.** The icon was checked by drawing it through
+  AppKit offscreen, in light and dark, and an independent review found no defects. DMG
+  from run 51723456568 (same tree as `main` after the merge).
 - **Manual checklist for the next DMG** (riskiest first): quit during a recording, then
   relaunch (meeting listed once, audio plays, no recovery prompt); Stop then quit within
   a few seconds (same); 30 s of speech without a pause (a segment after about 20 s, no
   repeated or missing words at the cut); pause and resume mid-sentence (timestamps still
   match the audio); recording bars follow the voice and system audio; per-meeting model
   leaves the Settings default alone; Save next to Copy writes the transcript; an import
-  with no speech warns; Start is disabled for a few seconds after Stop, also from the tray.
+  with no speech warns; Start is disabled for a few seconds after Stop, also from the tray;
+  the menu-bar icon is the pencil mascot and matches a light and a dark menu bar.
 
 ## Open items
 
