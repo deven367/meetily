@@ -1032,6 +1032,7 @@ fn meeting_saved_on_exit(folder_path: Option<&str>) -> Option<String> {
 /// kept, through the repository `api_save_transcript` uses.
 pub async fn save_meeting_on_exit<R: Runtime>(
     app: &AppHandle<R>,
+    meeting_id: Option<String>,
     meeting_title: &str,
     segments: &[crate::audio::recording_saver::TranscriptSegment],
     folder_path: Option<String>,
@@ -1039,6 +1040,7 @@ pub async fn save_meeting_on_exit<R: Runtime>(
     let state = app.try_state::<AppState>().ok_or("The database is not available")?;
     let meeting_id = TranscriptsRepository::save_transcript(
         state.db_manager.pool(),
+        meeting_id,
         meeting_title,
         &transcripts_from_recording(segments),
         folder_path.clone(),
@@ -1078,6 +1080,8 @@ pub async fn api_save_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
     auth_token: Option<String>,
+    // The id from `recording-started`: a meeting already saved under it is returned as is
+    meeting_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -1111,6 +1115,7 @@ pub async fn api_save_transcript<R: Runtime>(
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
         pool,
+        meeting_id,
         &meeting_title,
         &transcripts_to_save,
         folder_path,

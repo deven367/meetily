@@ -132,6 +132,7 @@ fn take_for_stop<'a, T>(
 fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     IS_RECORDING.store(true, Ordering::SeqCst);
+    *MEETING_ID.lock().unwrap() = Some(format!("meeting-{}", uuid::Uuid::new_v4()));
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
 }
@@ -165,6 +166,14 @@ fn exit_deadline_after(
 
 fn exit_deadline() -> Option<std::time::Instant> {
     *EXIT_DEADLINE.lock().unwrap()
+}
+
+/// Meeting id of the recording started last, sent in `recording-started`. Every save of the
+/// recording's meeting (frontend, quit, recovery check) uses it, so it is saved only once.
+static MEETING_ID: Mutex<Option<String>> = Mutex::new(None);
+
+fn meeting_id() -> Option<String> {
+    MEETING_ID.lock().unwrap().clone()
 }
 
 /// Folder of the recording the last stop took, so a stop that fails before emitting
@@ -672,6 +681,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Emit success event
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started successfully with parallel processing",
+        "meeting_id": meeting_id(),
         "devices": ["Default Microphone", "Default System Audio"],
         "workers": 3
     })).map_err(|e| e.to_string())?;
@@ -892,6 +902,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Emit success event
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started with custom devices and parallel processing",
+        "meeting_id": meeting_id(),
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
@@ -1260,7 +1271,8 @@ async fn save_for_exit<R: Runtime>(
         let segments = manager.get_transcript_segments();
         let title = manager.get_meeting_name().unwrap_or_else(|| "New Meeting".to_string());
         let folder = manager.get_meeting_folder().map(|p| p.to_string_lossy().to_string());
-        match crate::api::api::save_meeting_on_exit(app, &title, &segments, folder).await {
+        let id = meeting_id();
+        match crate::api::api::save_meeting_on_exit(app, id, &title, &segments, folder).await {
             Ok(_) => info!("Meeting saved before quitting; segment_count={}", segments.len()),
             Err(e) => error!("Failed to save the meeting before quitting: {}", e),
         }

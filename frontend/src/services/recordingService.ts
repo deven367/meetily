@@ -133,11 +133,11 @@ export class RecordingService {
 
   /**
    * Listen for recording-started event
-   * @param callback - Function to call when recording starts
+   * @param callback - Function to call when recording starts, with the recording's meeting id
    * @returns Promise that resolves to unlisten function
    */
-  async onRecordingStarted(callback: () => void): Promise<UnlistenFn> {
-    return listen('recording-started', callback);
+  async onRecordingStarted(callback: (meetingId?: string) => void): Promise<UnlistenFn> {
+    return listen<{ meeting_id?: string }>('recording-started', event => callback(event.payload?.meeting_id));
   }
 
   /**
