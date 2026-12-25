@@ -46,6 +46,12 @@ interface RetranscriptionResult {
   language: string | null;
 }
 
+interface RetranscriptionWarning {
+  meeting_id: string;
+  warning: string;
+  details?: string | null;
+}
+
 interface RetranscriptionError {
   meeting_id: string;
   error: string;
@@ -167,6 +173,24 @@ export function RetranscribeDialog({
         return;
       }
       unlisteners.push(unlistenComplete);
+
+      // Non-fatal warnings (e.g. transcript files on disk could not be updated)
+      const unlistenWarning = await listen<RetranscriptionWarning>(
+        'retranscription-warning',
+        (event) => {
+          if (event.payload.meeting_id === meetingId) {
+            toast.warning(event.payload.warning, {
+              description: event.payload.details ?? undefined,
+            });
+          }
+        }
+      );
+      if (cleanedUpRef.current) {
+        unlistenWarning();
+        unlisteners.forEach(u => u());
+        return;
+      }
+      unlisteners.push(unlistenWarning);
 
       // Error event
       const unlistenError = await listen<RetranscriptionError>(

@@ -70,6 +70,23 @@ pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> 
         .collect()
 }
 
+/// Warning text for meeting-folder files that could not be written after the
+/// database save succeeded (the database stays the source of truth).
+/// Returns (warning, details); names files only, never paths or transcript text.
+pub(crate) fn unwritten_files_warning(files: &[&str]) -> Option<(String, String)> {
+    if files.is_empty() {
+        return None;
+    }
+    Some((
+        "Meeting saved, but some files could not be written".to_string(),
+        format!(
+            "Could not write {} in the meeting folder. The transcript in the app is up to date, \
+             but the copy on disk may be stale or missing.",
+            files.join(" and ")
+        ),
+    ))
+}
+
 /// Write transcripts.json to a meeting folder (atomic write with temp file)
 pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<()> {
     let transcript_path = folder.join("transcripts.json");
@@ -281,6 +298,15 @@ pub async fn get_or_init_cloud_provider<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwritten_files_warning_names_the_files_only_when_some_failed() {
+        assert!(unwritten_files_warning(&[]).is_none());
+        let (_, details) = unwritten_files_warning(&["transcripts.json"]).unwrap();
+        assert!(details.contains("transcripts.json") && !details.contains("metadata.json"));
+        let (_, details) = unwritten_files_warning(&["transcripts.json", "metadata.json"]).unwrap();
+        assert!(details.contains("transcripts.json and metadata.json"));
+    }
 
     #[tokio::test]
     async fn test_engine_lifecycle_lock_serializes_acquirers() {

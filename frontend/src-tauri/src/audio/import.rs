@@ -18,7 +18,7 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
-use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, write_transcripts_json};
+use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, unwritten_files_warning, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
 use super::retranscription::is_cloud_provider;
@@ -100,6 +100,22 @@ pub struct ImportError {
 pub struct ImportWarning {
     pub warning: String,
     pub details: Option<String>,
+}
+
+/// Warning for speech that VAD found but the engine returned no text for.
+/// Kept apart from the "no speech detected" warning, which has different advice.
+fn untranscribed_speech_warning(vad_segments: usize, transcribed: usize) -> Option<ImportWarning> {
+    if vad_segments == 0 || transcribed > 0 {
+        return None;
+    }
+    Some(ImportWarning {
+        warning: "Speech was detected but could not be transcribed".to_string(),
+        details: Some(
+            "The file was imported, but the transcription model returned no text. \
+             Try a different model or language, then retranscribe the meeting."
+                .to_string(),
+        ),
+    })
 }
 
 /// Response when import is started
@@ -622,6 +638,11 @@ async fn run_import<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
+    if let Some(warning) = untranscribed_speech_warning(total_segments, transcribed_count) {
+        warn!("VAD found {} speech segments but none produced text", total_segments);
+        let _ = app.emit("import-warning", warning);
+    }
+
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&meeting_folder);
@@ -649,8 +670,10 @@ async fn run_import<R: Runtime>(
     // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
 
+    let mut unwritten: Vec<&str> = Vec::new();
     if let Err(e) = write_transcripts_json(&meeting_folder, &segments) {
         warn!("Failed to write transcripts.json: {}", e);
+        unwritten.push("transcripts.json");
     }
 
     if let Err(e) = write_import_metadata(
@@ -662,6 +685,11 @@ async fn run_import<R: Runtime>(
         "import",
     ) {
         warn!("Failed to write metadata.json: {}", e);
+        unwritten.push("metadata.json");
+    }
+
+    if let Some((warning, details)) = unwritten_files_warning(&unwritten) {
+        let _ = app.emit("import-warning", ImportWarning { warning, details: Some(details) });
     }
 
     emit_progress(&app, "complete", 100, "Import complete");
@@ -1015,6 +1043,14 @@ mod tests {
         assert!(AUDIO_EXTENSIONS.contains(&"wav"));
         assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
         assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
+    }
+
+    #[test]
+    fn untranscribed_speech_warns_only_when_speech_found_and_no_text() {
+        let warning = untranscribed_speech_warning(3, 0).expect("speech without text warns");
+        assert!(warning.warning.contains("could not be transcribed"));
+        assert!(untranscribed_speech_warning(0, 0).is_none(), "no speech has its own warning");
+        assert!(untranscribed_speech_warning(3, 1).is_none());
     }
 
     #[test]
