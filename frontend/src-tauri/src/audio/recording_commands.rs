@@ -140,6 +140,33 @@ fn finalize_recording_start() {
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
+/// When a quit is waiting for the recording: the time by which the stop must be done.
+static EXIT_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Part of a quit's time limit kept for the steps after the transcription wait.
+const EXIT_RESERVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A quit waits at most `limit` for the recording. From now on a stop saves the audio
+/// before it waits for transcription, and waits only as long as the quit allows.
+pub fn begin_exit(limit: std::time::Duration) {
+    let mut deadline = EXIT_DEADLINE.lock().unwrap();
+    *deadline = Some(exit_deadline_after(*deadline, std::time::Instant::now(), limit));
+}
+
+/// A later quit with a shorter limit (Dock Quit during Cmd+Q) tightens the deadline.
+fn exit_deadline_after(
+    current: Option<std::time::Instant>,
+    now: std::time::Instant,
+    limit: std::time::Duration,
+) -> std::time::Instant {
+    let deadline = now + limit.saturating_sub(EXIT_RESERVE);
+    current.map_or(deadline, |current| current.min(deadline))
+}
+
+fn exit_deadline() -> Option<std::time::Instant> {
+    *EXIT_DEADLINE.lock().unwrap()
+}
+
 /// Folder of the recording the last stop took, so a stop that fails before emitting
 /// `recording-stopped` can still link the saved meeting to its audio.
 static LAST_STOPPED_FOLDER: Mutex<Option<String>> = Mutex::new(None);
@@ -941,7 +968,7 @@ async fn stop_recording_for_session<R: Runtime>(
         (Ok(()), None)
     };
 
-    let (stop_result, manager_for_cleanup) = stop_result;
+    let (stop_result, mut manager_for_cleanup) = stop_result;
 
     match stop_result {
         Ok(_) => {
@@ -954,6 +981,17 @@ async fn stop_recording_for_session<R: Runtime>(
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
         }
+    }
+
+    // Quitting: save the audio before waiting for transcription, so that the quit's time
+    // limit covers it. A normal stop keeps transcribing first.
+    let mut audio_error = None;
+    let mut audio_saved = false;
+    if exit_deadline().is_some() {
+        if let Some(manager) = manager_for_cleanup.as_mut() {
+            audio_error = save_audio(manager, &app).await;
+        }
+        audio_saved = true;
     }
 
     // Step 1.5: Clean up transcript listener to release microphone
@@ -1008,22 +1046,28 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         });
 
-        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
-        match tokio::time::timeout(
-            tokio::time::Duration::from_secs(600), // 10 minutes max
-            task_handle
-        ).await {
-            Ok(Ok(())) => {
-                info!("✅ ALL transcription chunks processed successfully - no data lost");
+        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs,
+        // and no longer than a quit allows
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let deadline = || exit_deadline().map_or(limit, |exit| exit.min(limit));
+        let mut running = wait_for_transcription(task_handle, deadline, || {
+            !audio_saved && exit_deadline().is_some()
+        })
+        .await;
+        if !audio_saved && exit_deadline().is_some() {
+            // A quit began during this stop: secure the audio, then keep waiting if time allows
+            if let Some(manager) = manager_for_cleanup.as_mut() {
+                audio_error = save_audio(manager, &app).await;
             }
-            Ok(Err(e)) => {
-                warn!("⚠️ Transcription task completed with error: {:?}", e);
-                // Continue anyway - the worker may have processed most chunks
+            audio_saved = true;
+            if let Some(task) = running {
+                running = wait_for_transcription(task, deadline, || false).await;
             }
-            Err(_) => {
-                warn!("⏱️ Transcription timeout (10 minutes) reached, continuing shutdown to prevent indefinite hang");
-                // Continue shutdown even on timeout - better to lose some chunks than hang forever
-            }
+        }
+        match running {
+            None => info!("✅ ALL transcription chunks processed successfully - no data lost"),
+            // Continue shutdown - better to lose some chunks than hang forever
+            Some(_) => warn!("⏱️ Transcription time limit reached, continuing shutdown"),
         }
 
         // Stop progress monitoring
@@ -1239,7 +1283,6 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Perform final cleanup with the manager if available
-    let mut audio_error = None;
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
@@ -1247,7 +1290,9 @@ async fn stop_recording_for_session<R: Runtime>(
         let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
 
-        audio_error = save_audio(&mut manager, &app).await;
+        if !audio_saved {
+            audio_error = save_audio(&mut manager, &app).await;
+        }
 
         (meeting_folder, meeting_name)
     } else {
@@ -1308,6 +1353,31 @@ async fn stop_recording_for_session<R: Runtime>(
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Stopped)
+}
+
+/// Wait for the transcription task until it ends, `deadline()` passes or `interrupted()`
+/// turns true, checking both every 200 ms (a later quit can move the deadline earlier).
+/// Returns the task if it is still running.
+async fn wait_for_transcription(
+    mut task: JoinHandle<()>,
+    deadline: impl Fn() -> std::time::Instant,
+    interrupted: impl Fn() -> bool,
+) -> Option<JoinHandle<()>> {
+    loop {
+        let left = deadline().saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || interrupted() {
+            return Some(task);
+        }
+        match tokio::time::timeout(left.min(std::time::Duration::from_millis(200)), &mut task).await {
+            Ok(Ok(())) => return None,
+            Ok(Err(e)) => {
+                // Continue anyway - the worker may have processed most chunks
+                warn!("⚠️ Transcription task completed with error: {:?}", e);
+                return None;
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Finalize the recording's audio file. The stop goes on either way, since the transcript
@@ -2469,6 +2539,79 @@ mod stop_admission_tests {
         assert!(matches!(take_for_stop(&mut manager, &stopping, &recording, |_| true), Err(StopOutcome::NotActive)));
         assert!(!recording.load(Ordering::SeqCst));
         assert!(!stopping.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod exit_stop_tests {
+    use super::{exit_deadline_after, wait_for_transcription, EXIT_RESERVE};
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn transcription_wait_yields_to_a_quit_so_the_audio_can_be_saved() {
+        let quitting = Arc::new(AtomicBool::new(false));
+        let flag = quitting.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let transcription = tokio::spawn(std::future::pending::<()>());
+        let started = Instant::now();
+        let waiting = wait_for_transcription(transcription, || started + Duration::from_secs(600), || {
+            quitting.load(Ordering::SeqCst)
+        });
+        let running = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the wait ignored the quit");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        running.expect("the running task is handed back").abort();
+    }
+
+    #[tokio::test]
+    async fn transcription_wait_ends_with_the_task_or_at_the_deadline() {
+        let finishing = tokio::spawn(tokio::time::sleep(Duration::from_millis(30)));
+        let far = Instant::now() + Duration::from_secs(5);
+        assert!(wait_for_transcription(finishing, || far, || false).await.is_none());
+
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let started = Instant::now();
+        let running = wait_for_transcription(stuck, || started + Duration::from_millis(100), || false).await;
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        running.expect("the running task is handed back").abort();
+    }
+
+    #[tokio::test]
+    async fn transcription_wait_follows_a_deadline_moved_earlier() {
+        // Dock Quit during a Cmd+Q stop that already saved the audio
+        let tightened = Arc::new(AtomicBool::new(false));
+        let flag = tightened.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let started = Instant::now();
+        let deadline = || {
+            started + if tightened.load(Ordering::SeqCst) { Duration::ZERO } else { Duration::from_secs(600) }
+        };
+        let running = tokio::time::timeout(Duration::from_secs(5), wait_for_transcription(stuck, deadline, || false))
+            .await
+            .expect("the wait kept the old deadline");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        running.expect("the running task is handed back").abort();
+    }
+
+    #[test]
+    fn a_shorter_quit_tightens_the_deadline_and_keeps_a_reserve() {
+        let now = Instant::now();
+        let cmd_q = exit_deadline_after(None, now, Duration::from_secs(660));
+        assert_eq!(cmd_q, now + Duration::from_secs(660) - EXIT_RESERVE);
+        // Dock Quit while Cmd+Q is finalizing; a longer limit never extends the deadline
+        let dock = exit_deadline_after(Some(cmd_q), now, Duration::from_secs(60));
+        assert_eq!(dock, now + Duration::from_secs(60) - EXIT_RESERVE);
+        assert_eq!(exit_deadline_after(Some(dock), now, Duration::from_secs(660)), dock);
     }
 }
 
