@@ -23,6 +23,7 @@ export interface RecordingStoppedPayload {
   folder_path?: string;
   meeting_name?: string;
   audio_error?: string | null; // set when the audio file could not be saved
+  transcript_incomplete?: boolean; // set when the end of the transcript was lost
   meeting_id?: string | null; // id every save of this recording's meeting uses
 }
 

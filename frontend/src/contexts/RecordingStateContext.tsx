@@ -209,6 +209,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               duration: 10000,
             });
           }
+          if (payload.transcript_incomplete) {
+            toast.warning('The transcript may be incomplete', {
+              description: 'The end of the recording could not be transcribed. Open the meeting and use Enhance to retranscribe the recording.',
+              duration: 10000,
+            });
+          }
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
             // This ensures smooth UI transition for tray/keyboard stops
