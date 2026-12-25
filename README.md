@@ -35,8 +35,9 @@ Local transcription (Whisper / Parakeet) stays the default. To use a cloud model
 
 - Microphone and system audio stay aligned over long recordings instead of drifting apart ([#851](https://github.com/Zackriya-Solutions/meetily/issues/851)).
 - Pausing mid-sentence transcribes the open speech segment right away instead of holding it until resume ([#835](https://github.com/Zackriya-Solutions/meetily/issues/835)).
+- Speech that never pauses still gets a live transcript: after 20 seconds the open segment is cut at a quiet moment and transcribed, instead of waiting for the first pause ([#756](https://github.com/Zackriya-Solutions/meetily/issues/756)).
 - The bars next to the recording timer show the real microphone and system level instead of an animation ([#970](https://github.com/Zackriya-Solutions/meetily/issues/970)).
-- Quitting during a recording saves the audio and the meeting entry first; on a Dock quit or logout the audio is written before transcription finishes ([#871](https://github.com/Zackriya-Solutions/meetily/issues/871)).
+- Quitting during a recording, or right after stopping one, saves the audio and the meeting entry first; on a Dock quit or logout the audio is written before transcription finishes ([#871](https://github.com/Zackriya-Solutions/meetily/issues/871)).
 - A recording that cannot be saved says so: an unwritable recordings folder fails the start with an explanation, and a failed audio save shows an error instead of a silent success ([#781](https://github.com/Zackriya-Solutions/meetily/issues/781)).
 - Stop always saves the meeting, even with an empty transcript; a failed stop no longer leaves the app stuck in a recording state, and Stop cannot hang on a stalled device scan ([#885](https://github.com/Zackriya-Solutions/meetily/issues/885)).
 - The custom recordings folder is honoured by every way of starting a recording.

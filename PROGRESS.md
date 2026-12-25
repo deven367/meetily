@@ -117,10 +117,10 @@ Known behavior matrix (user-verified, 2026-08-31):
 
 ## Current state (2026-12-24, late)
 
-- `main` @ `c418d6f` is upstream v0.5.1 plus the fork. Everything below is verified by
+- `main` is upstream v0.5.1 plus the fork, through PR #47. Everything below is verified by
   unit tests, type checks and the macOS CI build only: **nothing merged on 2026-12-24 has
-  been tried in the running app.** Last all-green build of `main`: run 51691061710 on
-  `ff642c8` (341 Rust tests on macOS); the push build for `c418d6f` is run 51694005831.
+  been tried in the running app.** Test counts on `main` after #47: 424 on Linux, 361 on
+  macOS (the Linux count includes Linux-only tests).
 - Merged 2026-12-24 (numbers after "upstream" are upstream issues):
   - #35 CI speed, #36 audio lifecycle (drift, pause flush, quit, zombies, decoder RAM),
     #37 updater endpoint, stop recovery, Urdu, summary timeout. See the README list.
@@ -137,15 +137,20 @@ Known behavior matrix (user-verified, 2026-08-31):
   - #43 warnings for untranscribed imports (774) and unwritten transcript files (777;
     new event `retranscription-warning`).
   - #44 no data loss on quit, failed stop or failed save (781 and the audit below).
+  - #46 live speech is cut at 20 s at a quiet frame (756); the Silero session keeps
+    running across a cut. A failed VAD session rebuild is retried every 5 s.
+  - #47 quit-save follow-ups: a stopped recording is remembered in Rust until the
+    frontend saves it, so a quit in between saves it; every recording has a meeting id
+    from start (`recording-started` and `recording-stopped` carry `meeting_id`,
+    `api_save_transcript` takes an optional `meetingId`), and a save under an id that
+    already has a row returns that meeting.
 - **Audit of #36/#37 (2026-12-24)** found that quitting during a recording never wrote
   the meeting row, that a Dock quit could exit before the audio was written, and that a
-  failed stop could leave the app stuck. #44 fixes all three. Its independent review
-  recommended merging and left follow-ups, in progress on `fix/quit-save-followups`:
-  Stop followed by a quit within about 4.5 s still loses the row until recovery; the
-  quit-time row save sits behind the model unload; a recording without a folder can be
-  duplicated; "No audio checkpoints to merge" reaches the user verbatim.
-- In progress: `fix/756-bounded-live-speech` (upstream 756: no live transcript until the
-  speaker pauses).
+  failed stop could leave the app stuck. #44 and #47 fix these.
+- **Independent reviews** (fresh context, given the branch and criteria only) ran on
+  #44, #46 and #47. Each found something the tests had not: #46 a timeline offset
+  counted twice when a VAD session is rebuilt during a flush; #47 a save that used the
+  current recording's id instead of the stopped one's. Both were fixed before merging.
 - **Draft, needs a look in a real menu bar: PR #45** (upstream 421, monochrome template
   tray icon). DMG from run 51693508660.
 
@@ -155,6 +160,9 @@ Known behavior matrix (user-verified, 2026-08-31):
 |---|---|---|
 |Upstream 518|Deleting a meeting leaves its files on disk|Destructive: needs a path guard (only inside the recordings root) and a confirmation. Ask before building.|
 |Upstream 775|A lost final segment is reported as a clean stop|`audio/pipeline.rs` flush errors are only counted. Medium.|
+|Silero buffer|The VAD library holds the whole open utterance until a pause (about 230 MB per hour of non-stop audio)|Needs a silero-rs fix (`take_until` panics at the next speech end) or a session rollover.|
+|Stop then start within 4.5 s|The first recording's frontend save uses the transcript state the second start already cleared|Older than this fork's changes; the save should snapshot transcripts at stop.|
+|Untested wiring|The quit-time saves and the stop save's meeting id have helper tests only|The crate has no Tauri test harness; needs one or a manual checklist.|
 |Mixer|Gaps of 500 ms or less leave a mic/system offset of up to 500 ms; a late burst pads both streams|Minor; needs capture timestamps to fix properly.|
 |Onboarding|The "skip summary model" choice is not persisted across an app restart mid-onboarding|Minor.|
 |Summaries|A quit-saved meeting skips the frontend's summary-language pinning|Minor.|
