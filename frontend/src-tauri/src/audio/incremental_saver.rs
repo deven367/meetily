@@ -111,6 +111,11 @@ impl IncrementalAudioSaver {
         Ok(())
     }
 
+    /// Whether any audio reached the saver, so that `finalize` has something to merge
+    pub fn has_audio(&self) -> bool {
+        self.checkpoint_count > 0 || !self.checkpoint_buffer.is_empty()
+    }
+
     /// Finalize the recording: save final checkpoint, merge all checkpoints, cleanup
     ///
     /// Returns the path to the final merged audio.mp4 file

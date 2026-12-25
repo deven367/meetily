@@ -414,14 +414,14 @@ impl RecordingSaver {
         // Finalize incremental saver (merge checkpoints into final audio.mp4)
         let final_audio_path = {
             let mut saver = saver_arc.lock().await;
-            match saver.finalize().await {
+            match finalize_audio(&mut saver).await {
                 Ok(path) => {
                     info!("Successfully finalized audio");
                     path
                 }
                 Err(e) => {
                     error!("Failed to finalize incremental saver");
-                    return Err(format!("Failed to finalize audio: {}", e));
+                    return Err(e);
                 }
             }
         };
@@ -506,6 +506,17 @@ impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Shown when a recording ends without any audio
+const NO_AUDIO_CAPTURED: &str = "No audio was captured during this recording.";
+
+/// Merge the recording's audio, or say in plain words that there is none.
+async fn finalize_audio(saver: &mut IncrementalAudioSaver) -> Result<PathBuf, String> {
+    if !saver.has_audio() {
+        return Err(NO_AUDIO_CAPTURED.to_string());
+    }
+    saver.finalize().await.map_err(|e| format!("Failed to finalize audio: {}", e))
 }
 
 #[cfg(test)]
@@ -599,5 +610,24 @@ mod tests {
             .expect("the saver did not stop when the channel closed");
         let saver_arc = saver.incremental_saver.as_ref().unwrap();
         assert_eq!(saver_arc.lock().await.buffered_samples(), 100 * 480);
+    }
+
+    #[tokio::test]
+    async fn a_recording_without_audio_is_reported_in_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".checkpoints")).unwrap();
+        let mut saver = IncrementalAudioSaver::new(dir.path().to_path_buf(), 48000).unwrap();
+        assert_eq!(finalize_audio(&mut saver).await.unwrap_err(), NO_AUDIO_CAPTURED);
+        // Any audio goes on to the merge, whose errors keep their detail
+        saver
+            .add_chunk(AudioChunk {
+                data: vec![0.1; 480],
+                sample_rate: 48000,
+                timestamp: 0.0,
+                chunk_id: 0,
+                device_type: DeviceType::Microphone,
+            })
+            .unwrap();
+        assert!(saver.has_audio());
     }
 }
