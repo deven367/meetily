@@ -41,7 +41,22 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
-      const meetings = await indexedDBService.getAllMeetings();
+      const unsavedMeetings = await indexedDBService.getAllMeetings();
+
+      // A meeting saved by the app while it quit is already in the list: mark it saved
+      // instead of offering it for recovery, which would add it a second time
+      const savedFolders = new Set(
+        (await storageService.getMeetings().catch(() => [])).map(m => m.folder_path).filter(Boolean)
+      );
+      const meetings: MeetingMetadata[] = [];
+      for (const meeting of unsavedMeetings) {
+        if (meeting.folderPath && savedFolders.has(meeting.folderPath)) {
+          await indexedDBService.markMeetingSaved(meeting.meetingId)
+            .catch(error => console.warn('Failed to mark meeting as saved:', error));
+        } else {
+          meetings.push(meeting);
+        }
+      }
 
       // Filter out meetings older than 7 days and newer than 15 seconds
       // The 15 seconds threshold prevents showing meetings from the current session(jus in case)

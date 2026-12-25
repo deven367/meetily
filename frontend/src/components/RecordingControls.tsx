@@ -119,7 +119,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       const errorMsg = error instanceof Error ? error.message : String(error);
 
       // Check for device-related errors
-      if (errorMsg.startsWith('Your saved ') && errorMsg.includes('Choose a device in Recording Settings.')) {
+      if (errorMsg.includes('could not create the recording folder')) {
+        setDeviceError({
+          title: 'Recording Folder Unavailable',
+          message: 'Meetily could not create a folder for this recording. Please check that:\n• The recordings folder in Settings exists\n• Meetily can write to it, or choose another folder'
+        });
+      } else if (errorMsg.startsWith('Your saved ') && errorMsg.includes('Choose a device in Recording Settings.')) {
         setDeviceError({ title: 'Update Audio Device Selection', message: errorMsg });
       } else if (errorMsg.includes('microphone') || errorMsg.includes('mic') || errorMsg.includes('input')) {
         setDeviceError({
@@ -193,7 +198,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       toast.error(stillRecording ? 'Could not stop recording' : 'Recording stopped with an error', {
         description: error instanceof Error ? error.message : String(error),
       });
-      if (!stillRecording) onRecordingStop(true);
+      if (!stillRecording) {
+        // recording-stopped may not have carried the folder: link the meeting to its audio
+        const folderPath = await invoke<string | null>('get_last_recording_folder_path').catch(() => null);
+        if (folderPath) sessionStorage.setItem('last_recording_folder_path', folderPath);
+        onRecordingStop(true);
+      }
     } finally {
       setIsProcessing(false);
       setIsStopping(false);

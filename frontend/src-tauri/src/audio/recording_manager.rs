@@ -279,7 +279,10 @@ impl RecordingManager {
             return Err(RecordingStartError::TranscriptionRuntime(error));
         }
 
-        self.recording_saver.start_accumulation(auto_save, recording_receiver, save_folder);
+        if let Err(e) = self.recording_saver.start_accumulation(auto_save, recording_receiver, save_folder) {
+            self.cleanup_without_save().await;
+            return Err(e.into());
+        }
         self.recording_saver.set_device_info(
             microphone_device.as_ref().map(|d| d.name.clone()),
             system_device.as_ref().map(|d| d.name.clone())
@@ -405,11 +408,11 @@ impl RecordingManager {
                 info!("Recording saved successfully to: {}", file_path);
             }
             Ok(None) => {
-                debug!("Recording not saved (auto-save disabled or no audio data)");
+                debug!("Recording not saved (auto-save disabled)");
             }
             Err(e) => {
                 error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
+                return Err(anyhow::anyhow!(e));
             }
         }
 
@@ -566,6 +569,11 @@ impl RecordingManager {
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
+    }
+
+    /// Where the transcript listener adds segments, also after a stop took the manager
+    pub fn transcript_sink(&self) -> super::recording_saver::TranscriptSink {
+        self.recording_saver.transcript_sink()
     }
 
     /// Add a transcript chunk to be saved later (legacy method)

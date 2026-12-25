@@ -10,14 +10,27 @@ let outcome = 'stopped';
 let backendRecording = false;
 let globalStopping = false;
 let releaseStop: (() => void) | undefined;
+const lastFolder = '/recordings/Meeting_2026-01-01_10-00';
+const storage = new Map<string, string>();
+(globalThis as any).sessionStorage = {
+  getItem: (key: string) => storage.get(key) ?? null,
+  setItem: (key: string, value: string) => { storage.set(key, value); },
+  removeItem: (key: string) => { storage.delete(key); },
+};
 const invoke = mock(async (command: string) => {
   if (command === 'is_recording') return backendRecording;
+  if (command === 'get_last_recording_folder_path') return lastFolder;
   if (command !== 'stop_recording') return true;
   if (outcome === 'pending') {
     await new Promise<void>(resolve => { releaseStop = resolve; });
     return 'stopped';
   }
-  if (outcome === 'failure') throw new Error('Save failed');
+  // Tauri rejects with the command's error string, here the one the stop command returns
+  // after capture has ended (recording-stopped may not have been sent)
+  if (outcome === 'failure') throw 'Failed to create save directory: Permission denied (os error 13)';
+  // Not a real backend result anymore: the stop command no longer rejects while recording
+  // (a session without a manager now resolves not_active), so only the IPC layer can
+  if (outcome === 'ipc-failure') throw new Error('IPC request failed');
   return outcome;
 });
 mock.module('@tauri-apps/api/core', () => ({ invoke }));
@@ -60,13 +73,15 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
 test('owner completion waits for the native stop and recovers safely on errors', async () => {
   for (const scenario of [
     { result: 'pending', stillRecording: false },
-    { result: 'failure', stillRecording: true },
+    { result: 'ipc-failure', stillRecording: true },
     { result: 'failure', stillRecording: false },
   ]) {
     outcome = scenario.result;
     backendRecording = scenario.stillRecording;
     releaseStop = undefined;
-    const postprocess = mock(() => {});
+    storage.clear();
+    let folderAtSave = null as string | null;
+    const postprocess = mock(() => { folderAtSave = sessionStorage.getItem('last_recording_folder_path'); });
     await act(async () => {
       renderer = create(<RecordingControls isRecording onRecordingStop={postprocess}
         onRecordingStart={() => {}} onTranscriptReceived={() => {}}
@@ -82,8 +97,9 @@ test('owner completion waits for the native stop and recovers safely on errors',
       // Backend is still recording: keep UI active so Stop can be retried.
       expect(postprocess).not.toHaveBeenCalled();
     } else {
-      // Backend already stopped: save the meeting row so audio stays reachable.
+      // Backend already stopped: save the meeting row, linked to the recording's folder
       expect(postprocess).toHaveBeenCalledWith(true);
+      expect(folderAtSave).toBe(lastFolder);
     }
     await act(async () => renderer!.unmount());
     renderer = undefined;
