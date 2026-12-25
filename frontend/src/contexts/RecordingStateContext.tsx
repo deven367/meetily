@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
 
 /**
@@ -96,6 +97,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     (window as any).startRefusedWhileSaving = () => {
       if (!isFinishingRecording(statusRef.current)) return false;
       notifyStartBlockedWhileSaving();
+      // The tray already shows "Starting": put it back
+      invoke('refresh_tray_menu').catch(() => {});
       return true;
     };
     return () => { delete (window as any).startRefusedWhileSaving; };

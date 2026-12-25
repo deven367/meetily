@@ -151,13 +151,9 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             log::info!("Emitting start recording event from tray");
             if let Some(window) = app_clone.get_webview_window("main") {
                 // The reload drops a recording that is still being saved, so the page refuses (and
-                // says so) while one is: it exposes startRefusedWhileSaving for exactly this
+                // says so) while one is: it exposes startRefusedWhileSaving for exactly this, and
+                // calls `refresh_tray_menu` to take the tray off "Starting" again
                 let _ = window.eval("if (!(window.startRefusedWhileSaving && window.startRefusedWhileSaving())) { sessionStorage.setItem('autoStartRecording', 'true'); window.location.assign('/'); }");
-            }
-            // A refused start leaves the tray on "Starting": restore it unless a recording began
-            tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-            if !crate::is_recording().await {
-                update_tray_menu_async(&app_clone).await;
             }
         }
     });
@@ -339,6 +335,12 @@ async fn check_can_record<R: Runtime>(app: &AppHandle<R>) -> bool {
             false
         }
     }
+}
+
+/// The page refused a start requested from the tray: show the tray's real state again.
+#[tauri::command]
+pub async fn refresh_tray_menu<R: Runtime>(app: AppHandle<R>) {
+    update_tray_menu_async(&app).await;
 }
 
 pub async fn update_tray_menu_async<R: Runtime>(app: &AppHandle<R>) {
