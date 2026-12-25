@@ -22,10 +22,26 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     // Pass can_record=true initially, will be updated by update_tray_menu immediately
     let menu = build_menu(app, RecordingState::Stopped, true)?;
 
+    // macOS: a monochrome template image, which the system tints to match the menu bar
+    // (light or dark) instead of showing the full-colour app icon.
+    #[cfg(target_os = "macos")]
+    let tray_icon = {
+        // 22x36 px is 11x18 pt at 2x: the tray draws every icon 18 pt tall.
+        // Raw RGBA decoded from icons/tray_icon.png, because loading the PNG itself needs
+        // Tauri's `image-png` feature, which adds four crates for one small file.
+        const RGBA: &[u8] = include_bytes!("../icons/tray_icon.rgba");
+        const _: () = assert!(RGBA.len() == 22 * 36 * 4, "tray_icon.rgba is not 22x36 RGBA");
+        tauri::image::Image::new(RGBA, 22, 36)
+    };
+    // Other platforms draw the icon untinted, and a black glyph disappears on a dark taskbar.
+    #[cfg(not(target_os = "macos"))]
+    let tray_icon = app.default_window_icon().unwrap().clone();
+
     TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .tooltip("Meetily")
-        .icon(app.default_window_icon().unwrap().clone())
+        .icon(tray_icon)
+        .icon_as_template(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
         .build(app)?;
 
