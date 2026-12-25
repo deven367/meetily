@@ -150,8 +150,14 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
             log::info!("Emitting start recording event from tray");
             if let Some(window) = app_clone.get_webview_window("main") {
-                let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')"); // Set the flag to start recording automatically
-                let _ = window.eval("window.location.assign('/')");
+                // The reload drops a recording that is still being saved, so the page refuses (and
+                // says so) while one is: it exposes startRefusedWhileSaving for exactly this
+                let _ = window.eval("if (!(window.startRefusedWhileSaving && window.startRefusedWhileSaving())) { sessionStorage.setItem('autoStartRecording', 'true'); window.location.assign('/'); }");
+            }
+            // A refused start leaves the tray on "Starting": restore it unless a recording began
+            tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+            if !crate::is_recording().await {
+                update_tray_menu_async(&app_clone).await;
             }
         }
     });
