@@ -55,6 +55,7 @@ pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
+pub mod tinyasr_engine;
 pub mod state;
 pub mod summary;
 pub mod tray;
@@ -746,6 +747,14 @@ pub fn run() {
                 }
             });
 
+            // Set TinyASR models directory and initialize its engine (no model is loaded yet)
+            tinyasr_engine::commands::set_tinyasr_models_directory(&_app.handle());
+            tauri::async_runtime::spawn(async {
+                if let Err(e) = tinyasr_engine::commands::tinyasr_init().await {
+                    log::error!("Failed to initialize TinyASR engine on startup: {}", e);
+                }
+            });
+
             // Initialize ModelManager for summary engine (async, non-blocking)
             let app_handle_for_model_manager = _app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -858,6 +867,19 @@ pub fn run() {
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
             parakeet_engine::commands::open_parakeet_models_folder,
+            // TinyASR engine commands
+            tinyasr_engine::commands::tinyasr_init,
+            tinyasr_engine::commands::tinyasr_get_available_models,
+            tinyasr_engine::commands::tinyasr_load_model,
+            tinyasr_engine::commands::tinyasr_get_current_model,
+            tinyasr_engine::commands::tinyasr_is_model_loaded,
+            tinyasr_engine::commands::tinyasr_has_available_models,
+            tinyasr_engine::commands::tinyasr_validate_model_ready,
+            tinyasr_engine::commands::tinyasr_download_model,
+            tinyasr_engine::commands::tinyasr_cancel_download,
+            tinyasr_engine::commands::tinyasr_delete_model,
+            tinyasr_engine::commands::tinyasr_get_models_directory,
+            tinyasr_engine::commands::tinyasr_open_models_folder,
             // Parallel processing commands
             whisper_engine::parallel_commands::initialize_parallel_processor,
             whisper_engine::parallel_commands::start_parallel_processing,

@@ -78,4 +78,9 @@ pub trait TranscriptionProvider: Send + Sync {
 
     /// Get the provider name (for logging/debugging)
     fn provider_name(&self) -> &'static str;
+
+    /// True only for remote (cloud) providers; local providers keep the default.
+    fn is_cloud(&self) -> bool {
+        false
+    }
 }

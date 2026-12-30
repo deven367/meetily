@@ -108,14 +108,13 @@ pub async fn start_retranscription<R: Runtime>(
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_parakeet = provider.as_deref() == Some("parakeet");
     let use_cloud = is_cloud_provider(provider.as_deref());
-    let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider).await;
+    let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider.clone()).await;
 
     // Unload the engine after the batch job (success, failure, or cancellation).
     // A cloud job loaded none, so any loaded engine belongs to someone else.
     if !use_cloud {
-        super::common::unload_engine_after_batch(use_parakeet).await;
+        super::common::unload_engine_after_batch(provider.as_deref()).await;
     }
 
     // Guard will automatically clear flag on drop
@@ -193,6 +192,7 @@ async fn run_retranscription<R: Runtime>(
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let use_tinyasr = provider.as_deref() == Some("tinyasr");
     let use_cloud = is_cloud_provider(provider.as_deref());
 
     info!(
@@ -297,7 +297,7 @@ async fn run_retranscription<R: Runtime>(
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
     // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if !use_parakeet && !use_cloud {
+    let whisper_engine = if !use_parakeet && !use_tinyasr && !use_cloud {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
@@ -307,10 +307,18 @@ async fn run_retranscription<R: Runtime>(
     } else {
         None
     };
-    let cloud_engine: Option<Arc<crate::audio::transcription::cloud_provider::CloudTranscriptionProvider>> =
+    // Trait-based engines (cloud, TinyASR) share one transcription path below
+    let provider_engine: Option<Arc<dyn crate::audio::transcription::TranscriptionProvider>> =
         if use_cloud {
             let provider_id = provider.clone().unwrap();
             Some(get_or_init_cloud_provider(&app, &provider_id, model.as_deref()).await?)
+        } else if use_tinyasr {
+            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, model.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let tinyasr = crate::audio::transcription::TinyAsrProvider::new(snapshot);
+            tinyasr.check_language(language.as_deref()).map_err(|e| anyhow!(e))?;
+            Some(Arc::new(tinyasr))
         } else {
             None
         };
@@ -381,8 +389,8 @@ async fn run_retranscription<R: Runtime>(
                 .await
                 .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
             (text, 0.9f32)
-        } else if let Some(engine) = cloud_engine.as_ref() {
-            use crate::audio::transcription::provider::{TranscriptionError, TranscriptionProvider};
+        } else if let Some(engine) = provider_engine.as_ref() {
+            use crate::audio::transcription::provider::TranscriptionError;
             match engine.transcribe(segment.samples.clone(), language.clone()).await {
                 Ok(result) => (result.text, 0.9f32),
                 // One noisy segment in the wrong script must not abort the job
@@ -390,7 +398,7 @@ async fn run_retranscription<R: Runtime>(
                     suppressed_script_segments += 1;
                     continue;
                 }
-                Err(e) => return Err(anyhow!("Cloud transcription failed on segment {}: {}", i, e)),
+                Err(e) => return Err(anyhow!("{} transcription failed on segment {}: {}", engine.provider_name(), i, e)),
             }
         } else {
             let engine = whisper_engine.as_ref().unwrap();
@@ -903,7 +911,7 @@ mod tests {
         for provider in ["openai", "openrouter"] {
             assert!(is_cloud_provider(Some(provider)), "{provider}");
         }
-        for provider in [None, Some("whisper"), Some("localWhisper"), Some("parakeet")] {
+        for provider in [None, Some("whisper"), Some("localWhisper"), Some("parakeet"), Some("tinyasr")] {
             assert!(!is_cloud_provider(provider), "{provider:?}");
         }
     }

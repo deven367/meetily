@@ -4,6 +4,7 @@ import { DeviceSelection } from "@/components/DeviceSelection";
 import { cachedDeviceLabel } from "@/lib/audioDevices";
 import { LanguageSelection } from "@/components/LanguageSelection";
 import { TranscriptSettings } from "@/components/TranscriptSettings";
+import { useTinyAsrPackLanguages } from "@/lib/tinyasr";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { toast } from "sonner";
 import { useConfig } from "@/contexts/ConfigContext";
@@ -58,6 +59,9 @@ export function SettingsModals({
   } = useConfig();
 
   const { isRecording } = useRecordingState();
+  const tinyAsrPackLanguages = useTinyAsrPackLanguages(
+    transcriptModelConfig.provider === 'tinyasr' ? transcriptModelConfig.model : undefined
+  );
 
   return <>
     {/* Legacy Settings Modal */}
@@ -228,6 +232,7 @@ export function SettingsModals({
             onLanguageChange={setSelectedLanguage}
             disabled={isRecording}
             provider={transcriptModelConfig.provider}
+            packLanguages={tinyAsrPackLanguages}
           />
 
           <div className="mt-6 flex justify-end">
