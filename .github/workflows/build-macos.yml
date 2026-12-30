@@ -99,6 +99,10 @@ jobs:
       - working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
+          # Bun runs the tests without type-checking them, and `next build` only
+          # type-checks src several minutes into the macOS job.
+          pnpm exec tsc --noEmit
+          pnpm exec tsc -p tsconfig.test.json
           # Run each test file in its own Bun process so mock.module() overrides
           # never leak across files when ext4 directory order varies on Linux.
           while IFS= read -r test_file; do

@@ -1,5 +1,7 @@
 # Meetily
 
+[![Build and Test - macOS](https://github.com/deven367/meetily/actions/workflows/build-macos.yml/badge.svg?branch=main&event=push)](https://github.com/deven367/meetily/actions/workflows/build-macos.yml?query=branch%3Amain+event%3Apush)
+
 Personal fork of [Zackriya-Solutions/meetily](https://github.com/Zackriya-Solutions/meetily) (based on `v0.5.1`) that adds opt-in cloud transcription (**OpenAI** and **OpenRouter**) and bug fixes. Issues are disabled here.
 
 ## Install (macOS, Apple Silicon)
