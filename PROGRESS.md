@@ -1,7 +1,7 @@
 # Meetily — Work Progress & Handoff
 
 Personal fork of `Zackriya-Solutions/meetily` (removed from fork network; upstream
-issues referenced by number for traceability). Last updated: 2026-12-24 (late).
+issues referenced by number for traceability). Last updated: 2026-12-30.
 
 ## Environment notes (this machine: macOS, Apple Silicon)
 
@@ -150,6 +150,8 @@ Known behavior matrix (user-verified, 2026-08-31):
   - #45 macOS menu-bar icon as a monochrome template image that follows the light or
     dark menu bar (421): the pencil mascot at 22x36 px, embedded as raw RGBA with a
     build-time size check. Windows and Linux keep the app icon.
+- Merged 2026-12-30: #52 CI type-checks the frontend (`frontend-check` job), `rust-version`
+  is 1.80, and the README carries a status badge for pushes to `main`. No app change.
 - **Audit of #36/#37 (2026-12-24)** found that quitting during a recording never wrote
   the meeting row, that a Dock quit could exit before the audio was written, and that a
   failed stop could leave the app stuck. #44 and #47 fix these.
