@@ -20,7 +20,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
-import { LANGUAGES } from '@/constants/languages';
+import { LANGUAGES, isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
 import Analytics from '@/lib/analytics';
 
@@ -99,6 +99,13 @@ export function RetranscribeDialog({
     return availableModels.find(m => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
   const isParakeetModel = selectedModelDetails?.provider === 'parakeet';
+  const isCloudModel = isCloudTranscriptionProvider(selectedModelDetails?.provider);
+  const availableLanguages = useMemo(
+    () => languagesForProvider(LANGUAGES, selectedModelDetails?.provider),
+    [selectedModelDetails?.provider],
+  );
+  const effectiveLang =
+    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
@@ -231,9 +238,9 @@ export function RetranscribeDialog({
     setProgress(null);
 
     try {
-      const languageToSend = isParakeetModel ? null : selectedLang === 'auto' ? null : selectedLang;
+      const languageToSend = isParakeetModel ? null : effectiveLang === 'auto' ? null : effectiveLang;
       await Analytics.track('enhance_transcript_started', {
-        language: isParakeetModel ? 'auto' : (selectedLang === 'auto' ? 'auto' : selectedLang),
+        language: isParakeetModel ? 'auto' : (effectiveLang === 'auto' ? 'auto' : effectiveLang),
         model_provider: selectedModelDetails?.provider || '',
         model_name: selectedModelDetails?.name || ''
       });
@@ -331,12 +338,12 @@ export function RetranscribeDialog({
                   <Globe className="h-4 w-4 text-muted-foreground" />
                   <span className="text-sm font-medium">Language</span>
                 </div>
-                <Select value={selectedLang} onValueChange={setSelectedLang}>
+                <Select value={effectiveLang} onValueChange={setSelectedLang}>
                   <SelectTrigger className="w-full">
                     <SelectValue placeholder="Select language" />
                   </SelectTrigger>
                   <SelectContent className="max-h-60">
-                    {LANGUAGES.map((lang) => (
+                    {availableLanguages.map((lang) => (
                       <SelectItem key={lang.code} value={lang.code}>
                         {lang.name}
                       </SelectItem>

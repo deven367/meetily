@@ -35,7 +35,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useImportAudio, ImportResult } from '@/hooks/useImportAudio';
 import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
-import { LANGUAGES } from '@/constants/languages';
+import { LANGUAGES, isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
 
 
@@ -175,6 +175,13 @@ export function ImportAudioDialog({
     return availableModels.find((m) => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
   const isParakeetModel = selectedModel?.provider === 'parakeet';
+  const isCloudModel = isCloudTranscriptionProvider(selectedModel?.provider);
+  const availableLanguages = useMemo(
+    () => languagesForProvider(LANGUAGES, selectedModel?.provider),
+    [selectedModel?.provider],
+  );
+  const effectiveLang =
+    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
@@ -195,7 +202,7 @@ export function ImportAudioDialog({
     await startImport(
       fileInfo.path,
       title || fileInfo.filename,
-      isParakeetModel ? null : selectedLang === 'auto' ? null : selectedLang,
+      isParakeetModel ? null : effectiveLang === 'auto' ? null : effectiveLang,
       selectedModel?.name || null,
       selectedModel?.provider || null
     );
@@ -354,12 +361,12 @@ export function ImportAudioDialog({
                             <Globe className="h-4 w-4 text-muted-foreground" />
                             <span className="text-sm font-medium">Language</span>
                           </div>
-                          <Select value={selectedLang} onValueChange={setSelectedLang}>
+                          <Select value={effectiveLang} onValueChange={setSelectedLang}>
                             <SelectTrigger className="w-full">
                               <SelectValue placeholder="Select language" />
                             </SelectTrigger>
                             <SelectContent className="max-h-60">
-                              {LANGUAGES.map((lang) => (
+                              {availableLanguages.map((lang) => (
                                 <SelectItem key={lang.code} value={lang.code}>
                                   {lang.name}
                                 </SelectItem>

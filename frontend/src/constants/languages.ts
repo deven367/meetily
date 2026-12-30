@@ -38,3 +38,17 @@ export const LANGUAGES = [
   { code: 'bg', name: 'Bulgarian' },
   { code: 'lt', name: 'Lithuanian' },
 ];
+
+export function isCloudTranscriptionProvider(provider?: string): boolean {
+  return provider === 'openai' || provider === 'openrouter';
+}
+
+export function languagesForProvider<T extends { code: string }>(
+  languages: readonly T[],
+  provider?: string,
+): T[] {
+  if (isCloudTranscriptionProvider(provider)) {
+    return languages.filter((lang) => lang.code !== 'auto-translate');
+  }
+  return [...languages];
+}

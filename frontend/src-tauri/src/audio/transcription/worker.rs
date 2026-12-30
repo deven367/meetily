@@ -42,6 +42,8 @@ struct WorkerLogStats {
     emitted: u64,
     empty: u64,
     too_short: u64,
+    /// Chunks dropped because the output script did not match the language
+    script_mismatch: u64,
     failed: u64,
     model_not_loaded_failures: u64,
     engine_failures: u64,
@@ -90,12 +92,13 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
 
     if final_summary {
         info!(
-            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} script_mismatch={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.script_mismatch,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -120,14 +123,15 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
                 stats.completed
             );
         }
-    } else if stats.failed > 0 {
+    } else if stats.failed > 0 || stats.script_mismatch > 0 {
         warn!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} script_mismatch={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.script_mismatch,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -141,12 +145,13 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
         );
     } else {
         debug!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} script_mismatch={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.script_mismatch,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -245,6 +250,8 @@ pub fn start_transcription_task<R: Runtime>(
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
                 let mut last_summary = Instant::now();
+                let mut consecutive_script_mismatches: u64 = 0;
+                let mut script_mismatch_warned = false;
                 // Cloud settings the current engine was built from. None until the
                 // first chunk, which therefore rebuilds the engine once from the same
                 // saved settings.
@@ -330,6 +337,7 @@ pub fn start_transcription_task<R: Runtime>(
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
                                         stats.emitted += 1;
+                                        consecutive_script_mismatches = 0;
                                         #[cfg(debug_assertions)]
                                         if should_log_transcript_snippet(stats.emitted) {
                                             debug!(
@@ -347,6 +355,27 @@ pub fn start_transcription_task<R: Runtime>(
                             }
                             Err(TranscriptionError::AudioTooShort { .. }) => {
                                 stats.too_short += 1;
+                            }
+                            Err(TranscriptionError::ScriptMismatch { expected_language }) => {
+                                stats.script_mismatch += 1;
+                                consecutive_script_mismatches += 1;
+                                // Warn once if 3+ consecutive chunks mismatch
+                                // (e.g. English selected while another language is being spoken).
+                                if !script_mismatch_warned && consecutive_script_mismatches >= 3 {
+                                    script_mismatch_warned = true;
+                                    let _ = app_clone.emit(
+                                        "transcription-error",
+                                        &serde_json::json!({
+                                            "error": format!("Repeated wrong-script output for language '{}'", expected_language),
+                                            "userMessage": format!(
+                                                "Repeated segments did not match the selected language ({}) and were skipped. Check your transcription language setting if another language is being spoken.",
+                                                expected_language
+                                            ),
+                                            "actionable": false,
+                                            "phase": "chunk"
+                                        }),
+                                    );
+                                }
                             }
                             Err(TranscriptionError::ModelNotLoaded) => {
                                 stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
@@ -534,6 +563,11 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                     result.confidence,
                     result.is_partial,
                 )),
+                // Skipped chunks, not failures: the caller counts them without a toast.
+                Err(
+                    error @ (TranscriptionError::AudioTooShort { .. }
+                    | TranscriptionError::ScriptMismatch { .. }),
+                ) => Err(error),
                 Err(error) => {
                     // One cloud request can fail (network blip, rate limit, rejected
                     // key) while the recording itself is healthy: report it as a
@@ -612,8 +646,12 @@ fn format_recording_time(seconds: f64) -> String {
             ] {
                 stats.record_failure(category);
             }
+            // Script mismatches are skipped chunks, not failures
+            stats.script_mismatch += 2;
             let snapshot = stats.snapshot_and_reset();
             assert_eq!(snapshot.failed, 5);
+            assert_eq!(snapshot.script_mismatch, 2);
+            assert_eq!(stats.script_mismatch, 0);
             assert_eq!(snapshot.model_not_loaded_failures, 1);
             assert_eq!(snapshot.engine_failures, 1);
             assert_eq!(snapshot.unsupported_language_failures, 1);
