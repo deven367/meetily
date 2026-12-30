@@ -180,14 +180,14 @@ export function ImportAudioDialog({
     () => languagesForProvider(LANGUAGES, selectedModel?.provider),
     [selectedModel?.provider],
   );
+  const effectiveLang =
+    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
       setSelectedLang('auto');
-    } else if (isCloudModel && selectedLang === 'auto-translate') {
-      setSelectedLang('auto');
     }
-  }, [isParakeetModel, isCloudModel, selectedLang]);
+  }, [isParakeetModel, selectedLang]);
 
   const handleSelectFile = async () => {
     const info = await selectFile();
@@ -202,7 +202,7 @@ export function ImportAudioDialog({
     await startImport(
       fileInfo.path,
       title || fileInfo.filename,
-      isParakeetModel ? null : selectedLang === 'auto' ? null : selectedLang,
+      isParakeetModel ? null : effectiveLang === 'auto' ? null : effectiveLang,
       selectedModel?.name || null,
       selectedModel?.provider || null
     );
@@ -361,7 +361,7 @@ export function ImportAudioDialog({
                             <Globe className="h-4 w-4 text-muted-foreground" />
                             <span className="text-sm font-medium">Language</span>
                           </div>
-                          <Select value={selectedLang} onValueChange={setSelectedLang}>
+                          <Select value={effectiveLang} onValueChange={setSelectedLang}>
                             <SelectTrigger className="w-full">
                               <SelectValue placeholder="Select language" />
                             </SelectTrigger>

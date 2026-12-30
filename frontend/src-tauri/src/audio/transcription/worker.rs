@@ -250,8 +250,7 @@ pub fn start_transcription_task<R: Runtime>(
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
                 let mut last_summary = Instant::now();
-                let mut session_emitted: u64 = 0;
-                let mut session_script_mismatch: u64 = 0;
+                let mut consecutive_script_mismatches: u64 = 0;
                 let mut script_mismatch_warned = false;
                 // Cloud settings the current engine was built from. None until the
                 // first chunk, which therefore rebuilds the engine once from the same
@@ -338,7 +337,7 @@ pub fn start_transcription_task<R: Runtime>(
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
                                         stats.emitted += 1;
-                                        session_emitted += 1;
+                                        consecutive_script_mismatches = 0;
                                         #[cfg(debug_assertions)]
                                         if should_log_transcript_snippet(stats.emitted) {
                                             debug!(
@@ -359,13 +358,10 @@ pub fn start_transcription_task<R: Runtime>(
                             }
                             Err(TranscriptionError::ScriptMismatch { expected_language }) => {
                                 stats.script_mismatch += 1;
-                                session_script_mismatch += 1;
-                                // Warn once if repeated chunks mismatch with nothing emitted yet
+                                consecutive_script_mismatches += 1;
+                                // Warn once if 3+ consecutive chunks mismatch
                                 // (e.g. English selected while another language is being spoken).
-                                if !script_mismatch_warned
-                                    && session_emitted == 0
-                                    && session_script_mismatch >= 3
-                                {
+                                if !script_mismatch_warned && consecutive_script_mismatches >= 3 {
                                     script_mismatch_warned = true;
                                     let _ = app_clone.emit(
                                         "transcription-error",

@@ -104,14 +104,14 @@ export function RetranscribeDialog({
     () => languagesForProvider(LANGUAGES, selectedModelDetails?.provider),
     [selectedModelDetails?.provider],
   );
+  const effectiveLang =
+    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
       setSelectedLang('auto');
-    } else if (isCloudModel && selectedLang === 'auto-translate') {
-      setSelectedLang('auto');
     }
-  }, [isParakeetModel, isCloudModel, selectedLang]);
+  }, [isParakeetModel, selectedLang]);
 
   // Reset state only when dialog transitions from closed to open
   // This prevents re-initialization when config changes while dialog is already open
@@ -238,9 +238,9 @@ export function RetranscribeDialog({
     setProgress(null);
 
     try {
-      const languageToSend = isParakeetModel ? null : selectedLang === 'auto' ? null : selectedLang;
+      const languageToSend = isParakeetModel ? null : effectiveLang === 'auto' ? null : effectiveLang;
       await Analytics.track('enhance_transcript_started', {
-        language: isParakeetModel ? 'auto' : (selectedLang === 'auto' ? 'auto' : selectedLang),
+        language: isParakeetModel ? 'auto' : (effectiveLang === 'auto' ? 'auto' : effectiveLang),
         model_provider: selectedModelDetails?.provider || '',
         model_name: selectedModelDetails?.name || ''
       });
@@ -338,7 +338,7 @@ export function RetranscribeDialog({
                   <Globe className="h-4 w-4 text-muted-foreground" />
                   <span className="text-sm font-medium">Language</span>
                 </div>
-                <Select value={selectedLang} onValueChange={setSelectedLang}>
+                <Select value={effectiveLang} onValueChange={setSelectedLang}>
                   <SelectTrigger className="w-full">
                     <SelectValue placeholder="Select language" />
                   </SelectTrigger>
