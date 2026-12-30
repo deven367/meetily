@@ -12,7 +12,7 @@ This document provides a quick overview of all available CI/CD workflows in this
 **Key Features:**
 - Unsigned build (ad-hoc signing, no Apple Developer Certificate)
 - Builds the `llama-helper` sidecar with Metal support
-- Runs Rust tests on macOS and Bun frontend tests on Ubuntu alongside the build. Both count toward the workflow result.
+- Runs Rust tests on macOS, and the frontend type-checks and Bun tests on Ubuntu, alongside the build. Both count toward the workflow result.
 - Verifies the signed app, both sidecars and templates on every build.
 - When uploads are enabled, creates a compressed ULFO disk image containing the app and an Applications shortcut. The download uses the default Finder layout. Both the DMG and app are retained for 30 days.
 - Pushes and dispatches with uploads disabled stop at the app bundle, skipping DMG creation and the release archive.

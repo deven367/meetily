@@ -14,12 +14,12 @@ issues referenced by number for traceability). Last updated: 2026-12-24 (late).
   branch: build-type debug/release + upload-artifacts) and, since PR #20, on pushes to
   `main` (no upload, skipped for Markdown-only pushes; it keeps the caches that feature
   branches restore, because a run only reads caches from its own branch or `main`).
-  Two parallel jobs: `test` (`cargo test --lib` with an empty placeholder sidecar) and
-  `build-macos` (real llama-helper sidecar, binary cached by PR #22, then the Tauri
-  build). A test failure fails the run but no longer blocks the DMG. Do not re-add
+  Three parallel jobs: `test` (`cargo test --lib` with an empty placeholder sidecar),
+  `frontend-check` (type-checks and bun tests, on Ubuntu) and `build-macos` (real
+  llama-helper sidecar, binary cached by PR #22, then the Tauri build). A test failure fails the run but no longer blocks the DMG. Do not re-add
   `cache-on-failure` (a partial cache sticks under the exact key). Measured 2026-12-23:
   DMG after 28 m 38 s before; 8 m 16 s warm after #20; 5 m 07 s with the helper cache
-  hit. pnpm pinned to 10 (lockfile is v9.0; pnpm 8 silently ignored it).
+  hit. pnpm pinned to 9.15.9 (lockfile is v9.0; pnpm 8 silently ignored it).
   Since PR #34: the test job runs cargo once (a second invocation recompiled the crate,
   23-64 s); the pnpm cache key hashes `frontend/pnpm-lock.yaml` literally (a `**` glob
   made the post step walk `target/`, 10-19 s); the frontend builds on Node 22
@@ -32,9 +32,6 @@ issues referenced by number for traceability). Last updated: 2026-12-24 (late).
 - **Branch caches outlive their branch** and count toward the 10 GB limit (7.3 GB of dead
   caches found 2026-12-24). After deleting a branch: `gh cache list -R deven367/meetily`,
   then `gh cache delete <id>` for its ref.
-- **Known CI flake**: the frontend build downloads Source Sans 3 from Google
-  (`next/font/google` in `src/app/layout.tsx`). A failed fetch ends in
-  `An error occurred in next/font` (run 51501430561). Rerun the job.
 - **Linux Rust pre-check on omarchy** (`ssh omarchy`, Docker, no host toolchain):
   checkout `~/builds/meetily`, image `meetily-ci:local`, wrapper
   `~/builds/meetily-cache/run.sh <label> frontend/src-tauri '<cmd>'`. After
@@ -45,7 +42,8 @@ issues referenced by number for traceability). Last updated: 2026-12-24 (late).
   merged with the stack option.
 
 - Frontend checks (since PR #37): `cd frontend && npx tsc --noEmit && npx tsc -p tsconfig.test.json`
-  must both exit 0. CI runs every test file in its own process with bun 1.3.14; locally,
+  must both exit 0; the `frontend-check` CI job runs both. CI then runs every test file in
+  its own process with bun 1.3.14; locally,
   without bun installed: `for f in $(find tests -name '*.test.*'); do npx --yes bun@1.3.14 test "$f"; done`.
 - **Two Linux build slots on omarchy** (since 2026-12-24), so two agents can compile Rust
   at once, one per slot: `~/builds/meetily` + `run.sh`, and `~/builds/meetily-b` +
