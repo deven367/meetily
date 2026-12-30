@@ -1365,6 +1365,14 @@ async fn unload_model_and_track_meeting<R: Runtime>(app: AppHandle<R>, analytics
                 warn!("⚠️ No Parakeet engine found to unload model");
             }
         }
+        Some("tinyasr") => {
+            info!("Unloading TinyASR language pack...");
+            match crate::tinyasr_engine::commands::get_engine() {
+                Some(engine) if engine.unload_model().await => info!("✅ TinyASR pack unloaded"),
+                Some(_) => info!("No TinyASR pack was loaded"),
+                None => warn!("⚠️ No TinyASR engine found to unload model"),
+            }
+        }
         Some("openai") | Some("openrouter") | Some("deepgram") | Some("elevenLabs") | Some("groq") => {
             // Cloud providers never load a local model; nothing to unload.
             info!("☁️ Cloud transcription provider has no local model to unload");

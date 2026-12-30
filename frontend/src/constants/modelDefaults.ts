@@ -16,10 +16,16 @@ export const DEFAULT_WHISPER_MODEL = 'large-v3-turbo';
 export const DEFAULT_PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
 /**
+ * Default TinyASR language pack (matches config::DEFAULT_TINYASR_PACK in Rust).
+ */
+export const DEFAULT_TINYASR_PACK = 'en-es-it-pt';
+
+/**
  * Model defaults by provider type
  */
 export const MODEL_DEFAULTS = {
   whisper: DEFAULT_WHISPER_MODEL,
   localWhisper: DEFAULT_WHISPER_MODEL,
   parakeet: DEFAULT_PARAKEET_MODEL,
+  tinyasr: DEFAULT_TINYASR_PACK,
 } as const;

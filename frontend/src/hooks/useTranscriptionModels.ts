@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { TinyAsrAPI } from '@/lib/tinyasr';
 
 export interface RawModelInfo {
   name: string;
@@ -8,10 +9,12 @@ export interface RawModelInfo {
 }
 
 export interface ModelOption {
-  provider: 'whisper' | 'parakeet' | 'openai' | 'openrouter';
+  provider: 'whisper' | 'parakeet' | 'tinyasr' | 'openai' | 'openrouter';
   name: string;
   displayName: string;
   size_mb: number;
+  /** Languages a TinyASR pack supports; undefined for other providers. */
+  languages?: string[];
 }
 
 interface TranscriptModelConfig {
@@ -33,8 +36,19 @@ export function fetchCloudTranscriptionModels(
   return invoke<string[]>('api_get_cloud_transcription_models', { provider, apiKey });
 }
 
+const LOCAL_PROVIDERS = ['localWhisper', 'parakeet', 'tinyasr'];
+const isLocalModel = (m: ModelOption) => m.provider === 'whisper' || m.provider === 'parakeet' || m.provider === 'tinyasr';
+
 /**
- * Custom hook for fetching and managing transcription models (Whisper and Parakeet).
+ * Default when the configured model isn't available. A local configuration falls back
+ * only to another downloaded local model, never silently to a cloud provider.
+ */
+export function fallbackModel(models: ModelOption[], configuredProvider: string): ModelOption | undefined {
+  return LOCAL_PROVIDERS.includes(configuredProvider) ? models.find(isLocalModel) : models[0];
+}
+
+/**
+ * Custom hook for fetching and managing transcription models (Whisper, Parakeet, TinyASR, and cloud).
  *
  * This hook centralizes the model fetching logic that was previously duplicated
  * in ImportAudioDialog and RetranscribeDialog components.
@@ -90,6 +104,25 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     } catch (err) {
       console.error('Failed to fetch Parakeet models:', err);
     }
+
+    // Fetch downloaded TinyASR language packs
+    try {
+      await TinyAsrAPI.init();
+      const tinyAsrModels = await TinyAsrAPI.getAvailableModels();
+      allModels.push(
+        ...tinyAsrModels
+          .filter((m) => m.status === 'Available')
+          .map((m) => ({
+            provider: 'tinyasr' as const,
+            name: m.name,
+            displayName: `🪶 ${m.display_name}`,
+            size_mb: m.size_mb,
+            languages: m.languages,
+          }))
+      );
+    } catch (err) {
+      console.error('Failed to fetch TinyASR models:', err);
+    }
     // Cloud models (OpenAI / OpenRouter): fetched live, static list as fallback
     const cloudLabels = { openai: 'OpenAI', openrouter: 'OpenRouter' } as const;
     const cloudProviders = ['openai', 'openrouter'] as const;
@@ -128,19 +161,15 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
       (m) =>
         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
         (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel) ||
+        (configuredProvider === 'tinyasr' && m.provider === 'tinyasr' && m.name === configuredModel) ||
         (configuredProvider === 'openai' && m.provider === 'openai' && m.name === configuredModel) ||
         (configuredProvider === 'openrouter' && m.provider === 'openrouter' && m.name === configuredModel)
     );
 
     // Only set default model if user hasn't manually selected one
     if (!userSelectedRef.current) {
-      if (configuredMatch) {
-        // Use the configured model if available
-        setSelectedModelKey(`${configuredMatch.provider}:${configuredMatch.name}`);
-      } else if (allModels.length > 0) {
-        // Fall back to first available model
-        setSelectedModelKey(`${allModels[0].provider}:${allModels[0].name}`);
-      }
+      const fallback = configuredMatch ?? fallbackModel(allModels, configuredProvider);
+      if (fallback) setSelectedModelKey(`${fallback.provider}:${fallback.name}`);
     }
 
     setLoadingModels(false);

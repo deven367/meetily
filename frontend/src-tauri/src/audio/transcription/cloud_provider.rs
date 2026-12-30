@@ -552,6 +552,10 @@ impl TranscriptionProvider for CloudTranscriptionProvider {
     fn provider_name(&self) -> &'static str {
         self.provider_label
     }
+
+    fn is_cloud(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

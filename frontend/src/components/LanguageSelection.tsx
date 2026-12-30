@@ -3,7 +3,7 @@ import { Globe } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
-import { isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
+import { effectiveLanguageFor, isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
 
 export interface Language {
   code: string;
@@ -119,27 +119,32 @@ interface LanguageSelectionProps {
   selectedLanguage: string;
   onLanguageChange: (language: string) => void;
   disabled?: boolean;
-  provider?: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai' | 'openrouter';
+  provider?: 'localWhisper' | 'parakeet' | 'tinyasr' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai' | 'openrouter';
+  /** Languages of the selected TinyASR pack; limits the choices when provider is 'tinyasr'. */
+  packLanguages?: string[];
 }
 
 export function LanguageSelection({
   selectedLanguage,
   onLanguageChange,
   disabled = false,
-  provider = 'localWhisper'
+  provider = 'localWhisper',
+  packLanguages
 }: LanguageSelectionProps) {
   const [saving, setSaving] = useState(false);
   const { setSelectedLanguage } = useConfig();
 
   // Parakeet only supports auto-detection (doesn't support manual language selection)
   const isParakeet = provider === 'parakeet';
-  // Cloud /audio/transcriptions endpoints transcribe but never translate
+  // Cloud /audio/transcriptions endpoints and TinyASR transcribe but never translate
   const isCloud = isCloudTranscriptionProvider(provider);
+  const isTinyAsr = provider === 'tinyasr';
   const availableLanguages = isParakeet
     ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
-    : languagesForProvider(LANGUAGES, provider);
-  // A saved 'auto-translate' runs as plain auto-detect on cloud providers
-  const effectiveLanguage = isCloud && selectedLanguage === 'auto-translate' ? 'auto' : selectedLanguage;
+    : languagesForProvider(LANGUAGES, provider, packLanguages);
+  // Derived, not saved: an unsupported choice runs as Auto Detect, and the saved
+  // preference still applies when switching back to Whisper
+  const effectiveLanguage = effectiveLanguageFor(selectedLanguage, provider, packLanguages);
 
   const handleLanguageChange = async (languageCode: string) => {
     setSaving(true);
@@ -174,7 +179,7 @@ export function LanguageSelection({
   };
 
   // Find the selected language name for display
-  const selectedLanguageName = LANGUAGES.find(
+  const selectedLanguageName = availableLanguages.find(
     lang => lang.code === effectiveLanguage
   )?.name || 'Auto Detect (Original Language)';
 
@@ -219,6 +224,29 @@ export function LanguageSelection({
             <p className="text-gray-600">
               Cloud providers do not translate; Auto Detect keeps the original language.
             </p>
+          )}
+          {isTinyAsr && (
+            <p className="text-gray-600">
+              TinyASR transcribes only the selected pack&apos;s languages
+              {packLanguages?.length ? ` (${packLanguages.join(', ')})` : ''} and does not translate.
+            </p>
+          )}
+          {/* Recording validates the saved language, so an unsupported one blocks recording */}
+          {isTinyAsr && selectedLanguage !== 'auto-translate' && effectiveLanguage !== selectedLanguage && (
+            <div className="p-2 bg-amber-50 border border-amber-200 rounded text-amber-800">
+              <p>
+                Your saved language ({selectedLanguage}) isn&apos;t in this pack, so recording won&apos;t start until you
+                pick one of the pack&apos;s languages or Auto Detect.
+              </p>
+              <button
+                type="button"
+                onClick={() => handleLanguageChange('auto')}
+                disabled={disabled || saving}
+                className="mt-1 font-medium underline disabled:opacity-50"
+              >
+                Use Auto Detect
+              </button>
+            </div>
           )}
           {effectiveLanguage === 'auto' && (
             <div className="p-2 bg-yellow-50 border border-yellow-200 rounded text-yellow-800">

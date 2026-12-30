@@ -28,3 +28,7 @@ debug = 0
 # such as rubato::SincFixedIn<f32>. Non-upload CI builds override this to 0.
 [profile.release.package.meetily]
 opt-level = "z"
+
+# TinyASR runs its INT4 kernels in Rust; unoptimized dev builds are too slow to transcribe in real time.
+[profile.dev.package.tinyasr]
+opt-level = 3

@@ -20,7 +20,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
-import { LANGUAGES, isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
+import { LANGUAGES, effectiveLanguageFor, languagesForProvider } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
 import Analytics from '@/lib/analytics';
 
@@ -99,13 +99,14 @@ export function RetranscribeDialog({
     return availableModels.find(m => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
   const isParakeetModel = selectedModelDetails?.provider === 'parakeet';
-  const isCloudModel = isCloudTranscriptionProvider(selectedModelDetails?.provider);
+  const isTinyAsrModel = selectedModelDetails?.provider === 'tinyasr';
+  const packLanguages = selectedModelDetails?.languages;
   const availableLanguages = useMemo(
-    () => languagesForProvider(LANGUAGES, selectedModelDetails?.provider),
-    [selectedModelDetails?.provider],
+    () => languagesForProvider(LANGUAGES, selectedModelDetails?.provider, packLanguages),
+    [selectedModelDetails?.provider, packLanguages],
   );
-  const effectiveLang =
-    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
+  // Derived, so the saved preference survives switching back to a model that supports it
+  const effectiveLang = effectiveLanguageFor(selectedLang, selectedModelDetails?.provider, packLanguages);
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
@@ -353,6 +354,11 @@ export function RetranscribeDialog({
                 <p className="text-xs text-muted-foreground">
                   Select a specific language to improve accuracy, or use auto-detect
                 </p>
+                {isTinyAsrModel && (
+                  <p className="text-xs text-muted-foreground">
+                    TinyASR transcribes only this pack's languages{packLanguages?.length ? ` (${packLanguages.join(', ')})` : ''} and doesn't translate; other choices use Auto Detect.
+                  </p>
+                )}
               </div>
             ) : (
               <div className="space-y-3">

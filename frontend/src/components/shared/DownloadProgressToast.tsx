@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { X, Download, Check, Loader2, ArrowBigDownDash } from 'lucide-react';
 import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
+import type { TinyAsrDownloadProgressEvent } from '@/lib/tinyasr';
 
 interface DownloadProgress {
   modelName: string;
@@ -283,6 +284,67 @@ export function useDownloadProgressToast() {
         updateDownload(modelName, downloadData);
         // Clean up after 11 seconds (error toast duration is 10s + 1s buffer)
         cleanupDownload(modelName, 11000);
+      }
+    );
+
+    return () => {
+      unlistenProgress.then((fn) => fn());
+      unlistenComplete.then((fn) => fn());
+      unlistenError.then((fn) => fn());
+    };
+  }, [updateDownload, cleanupDownload]);
+
+  // Listen to TinyASR language pack download events. Keys are prefixed so a
+  // pack name (e.g. "ja") never collides with another engine's model name.
+  useEffect(() => {
+    // ponytail: events carry only a percentage, so MB uses a typical ~35 MB pack; pass sizes in the event if exact MB matters
+    const PACK_MB = 35;
+    const base = (modelName: string) => ({
+      modelName: `tinyasr:${modelName}`,
+      displayName: `Language Pack (TinyASR ${modelName})`,
+      totalMb: PACK_MB,
+      speedMbps: 0,
+    });
+
+    const unlistenProgress = listen<TinyAsrDownloadProgressEvent>(
+      'tinyasr-model-download-progress',
+      (event) => {
+        const { modelName, progress, status } = event.payload;
+        const key = `tinyasr:${modelName}`;
+        const cancelled = status === 'cancelled';
+        updateDownload(key, {
+          ...base(modelName),
+          progress,
+          downloadedMb: (PACK_MB * progress) / 100,
+          status: cancelled ? 'cancelled' : 'downloading',
+        });
+        if (cancelled) cleanupDownload(key, 6000);
+      }
+    );
+
+    const unlistenComplete = listen<{ modelName: string }>(
+      'tinyasr-model-download-complete',
+      (event) => {
+        const { modelName } = event.payload;
+        const key = `tinyasr:${modelName}`;
+        updateDownload(key, { ...base(modelName), progress: 100, downloadedMb: PACK_MB, status: 'completed' });
+        cleanupDownload(key, 4000);
+      }
+    );
+
+    const unlistenError = listen<{ modelName: string; error: string }>(
+      'tinyasr-model-download-error',
+      (event) => {
+        const { modelName, error } = event.payload;
+        const key = `tinyasr:${modelName}`;
+        updateDownload(key, {
+          ...base(modelName),
+          progress: 0,
+          downloadedMb: 0,
+          status: 'error',
+          error: categorizeError(error),
+        });
+        cleanupDownload(key, 11000);
       }
     );
 

@@ -179,7 +179,7 @@ impl SettingsRepository {
     ) -> std::result::Result<(), sqlx::Error> {
         let api_key_column = match provider {
             "localWhisper" => "whisperApiKey",
-            "parakeet" => return Ok(()), // Parakeet doesn't need an API key, return early
+            "parakeet" | "tinyasr" => return Ok(()), // Local providers need no API key
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -212,7 +212,7 @@ impl SettingsRepository {
     ) -> std::result::Result<Option<String>, sqlx::Error> {
         let api_key_column = match provider {
             "localWhisper" => "whisperApiKey",
-            "parakeet" => return Ok(None), // Parakeet doesn't need an API key
+            "parakeet" | "tinyasr" => return Ok(None), // Local providers need no API key
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -372,5 +372,23 @@ impl SettingsRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsRepository;
+    use sqlx::SqlitePool;
+
+    /// Local providers have no API key column: saving is a no-op and reading returns None,
+    /// before any query runs (the in-memory pool has no tables).
+    #[tokio::test]
+    async fn local_transcript_providers_need_no_api_key() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for provider in ["parakeet", "tinyasr"] {
+            SettingsRepository::save_transcript_api_key(&pool, provider, "unused").await.unwrap();
+            assert_eq!(SettingsRepository::get_transcript_api_key(&pool, provider).await.unwrap(), None);
+        }
+        assert!(SettingsRepository::get_transcript_api_key(&pool, "bogus").await.is_err());
     }
 }

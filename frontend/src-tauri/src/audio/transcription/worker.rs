@@ -31,7 +31,7 @@ fn should_emit_transcript(text: &str) -> bool {
 }
 
 #[cfg(any(debug_assertions, test))]
-fn should_log_transcript_snippet(accepted_count: u64) -> bool {
+fn should_log_accepted_result(accepted_count: u64) -> bool {
     accepted_count <= 5 || accepted_count % 25 == 0
 }
 
@@ -256,6 +256,10 @@ pub fn start_transcription_task<R: Runtime>(
                 // first chunk, which therefore rebuilds the engine once from the same
                 // saved settings.
                 let mut engine_built_from: Option<(String, String, String)> = None;
+                // Only a session that started on a cloud provider may be rebuilt from
+                // saved cloud settings; a local provider (TinyASR) must never turn cloud.
+                let is_cloud_session =
+                    matches!(&engine_clone, TranscriptionEngine::Provider(p) if p.is_cloud());
 
                 while let Some(chunk) = {
                     let mut receiver = work_receiver_clone.lock().await;
@@ -273,7 +277,7 @@ pub fn start_transcription_task<R: Runtime>(
                     let processing_started = Instant::now();
 
                     // Pick up a cloud key/model/provider fixed in Settings mid-recording.
-                    if matches!(engine_clone, TranscriptionEngine::Provider(_)) {
+                    if is_cloud_session {
                         if let Some(settings) = read_cloud_engine_settings(&app_clone).await {
                             if engine_built_from.as_ref() != Some(&settings) {
                                 let (provider, model, api_key) = &settings;
@@ -339,11 +343,13 @@ pub fn start_transcription_task<R: Runtime>(
                                         stats.emitted += 1;
                                         consecutive_script_mismatches = 0;
                                         #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
+                                        if should_log_accepted_result(stats.emitted) {
+                                            // Metadata only: transcript text is never logged
                                             debug!(
-                                                "accepted transcript result #{}: {}",
+                                                "accepted transcript result #{} ({} chars, {:.1}s audio)",
                                                 stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
+                                                update.text.chars().count(),
+                                                update.duration
                                             );
                                         }
                                     } else {
@@ -630,10 +636,10 @@ fn format_recording_time(seconds: f64) -> String {
         #[test]
         fn logging_worker_sampling_and_diagnostics_are_bounded() {
             for accepted_count in [1, 2, 3, 4, 5, 25, 50] {
-                assert!(should_log_transcript_snippet(accepted_count));
+                assert!(should_log_accepted_result(accepted_count));
             }
             for accepted_count in [6, 24, 26, 49] {
-                assert!(!should_log_transcript_snippet(accepted_count));
+                assert!(!should_log_accepted_result(accepted_count));
             }
 
             let mut stats = WorkerLogStats::default();

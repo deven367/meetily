@@ -4,6 +4,7 @@
 
 use super::cloud_provider::CloudTranscriptionProvider;
 use super::provider::TranscriptionProvider;
+use super::tinyasr_provider::TinyAsrProvider;
 use log::{info, warn};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
@@ -136,6 +137,23 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "tinyasr" => {
+            info!("🔍 Validating TinyASR language pack...");
+            let (pack, _) = crate::tinyasr_engine::commands::ensure_model_loaded(app, Some(&config.model))
+                .await
+                .inspect_err(|e| warn!("❌ TinyASR validation failed: {}", e))?;
+            // Reject an unsupported language now rather than failing every chunk, and
+            // unload the pack so it does not linger as if it were ready for this session
+            let language = crate::get_language_preference_internal();
+            if let Err(e) = pack.check_language(language.as_deref()) {
+                if let Some(engine) = crate::tinyasr_engine::commands::get_engine() {
+                    engine.unload_model().await;
+                }
+                return Err(e);
+            }
+            info!("✅ TinyASR pack ready: {}", pack.name);
+            Ok(())
+        }
         "openai" | "openrouter" => {
             let provider_label = if config.provider == "openrouter" {
                 "OpenRouter"
@@ -163,7 +181,7 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'tinyasr'.",
                 other
             ))
         }
@@ -205,6 +223,7 @@ mod tests {
         assert_ne!(base, cloud_engine_settings("openai", "whisper-1", Some("sk-b")));
 
         assert_eq!(cloud_engine_settings("parakeet", "x", Some("k")), None);
+        assert_eq!(cloud_engine_settings("tinyasr", "en-es-it-pt", Some("k")), None);
         assert_eq!(cloud_engine_settings("localWhisper", "small", Some("k")), None);
         assert_eq!(cloud_engine_settings("openai", "whisper-1", None), None);
         assert_eq!(cloud_engine_settings("openai", "whisper-1", Some("")), None);
@@ -288,6 +307,13 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "tinyasr" => {
+            info!("Initializing TinyASR transcription engine");
+            // The configured pack exactly; the provider keeps its own snapshot of it, and
+            // its detected-language cache starts empty for this session
+            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(app, Some(&config.model)).await?;
+            Ok(TranscriptionEngine::Provider(Arc::new(TinyAsrProvider::new(snapshot))))
         }
         "openai" | "openrouter" => {
             let provider_label = if config.provider == "openrouter" {

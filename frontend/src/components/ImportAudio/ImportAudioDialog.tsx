@@ -35,7 +35,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useImportAudio, ImportResult } from '@/hooks/useImportAudio';
 import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
-import { LANGUAGES, isCloudTranscriptionProvider, languagesForProvider } from '@/constants/languages';
+import { LANGUAGES, effectiveLanguageFor, languagesForProvider } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
 
 
@@ -175,13 +175,14 @@ export function ImportAudioDialog({
     return availableModels.find((m) => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
   const isParakeetModel = selectedModel?.provider === 'parakeet';
-  const isCloudModel = isCloudTranscriptionProvider(selectedModel?.provider);
+  const isTinyAsrModel = selectedModel?.provider === 'tinyasr';
+  const packLanguages = selectedModel?.languages;
   const availableLanguages = useMemo(
-    () => languagesForProvider(LANGUAGES, selectedModel?.provider),
-    [selectedModel?.provider],
+    () => languagesForProvider(LANGUAGES, selectedModel?.provider, packLanguages),
+    [selectedModel?.provider, packLanguages],
   );
-  const effectiveLang =
-    isCloudModel && selectedLang === 'auto-translate' ? 'auto' : selectedLang;
+  // Derived, so the saved preference survives switching back to a model that supports it
+  const effectiveLang = effectiveLanguageFor(selectedLang, selectedModel?.provider, packLanguages);
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
@@ -373,6 +374,11 @@ export function ImportAudioDialog({
                               ))}
                             </SelectContent>
                           </Select>
+                          {isTinyAsrModel && (
+                            <p className="text-xs text-muted-foreground">
+                              TinyASR transcribes only this pack's languages{packLanguages?.length ? ` (${packLanguages.join(', ')})` : ''} and doesn't translate; other choices use Auto Detect.
+                            </p>
+                          )}
                         </div>
                       ) : (
                         <div className="space-y-2">
