@@ -169,7 +169,7 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     // Only set default model if user hasn't manually selected one
     if (!userSelectedRef.current) {
       const fallback = configuredMatch ?? fallbackModel(allModels, configuredProvider);
-      if (fallback) setSelectedModelKey(`${fallback.provider}:${fallback.name}`);
+      setSelectedModelKey(fallback ? `${fallback.provider}:${fallback.name}` : '');
     }
 
     setLoadingModels(false);
@@ -178,6 +178,7 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
   // Reset user selection tracking (call when dialog opens fresh)
   const resetSelection = useCallback(() => {
     userSelectedRef.current = false;
+    setSelectedModelKey('');
   }, []);
 
   return {

@@ -9,7 +9,6 @@ import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import { TinyAsrModelManager } from './TinyAsrModelManager';
-import { DEFAULT_TINYASR_PACK } from '../constants/modelDefaults';
 import { STATIC_CLOUD_MODELS, fetchCloudTranscriptionModels } from '../hooks/useTranscriptionModels';
 
 
@@ -224,11 +223,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 onValueChange={(value) => {
                                     const provider = value as TranscriptModelProps['provider'];
                                     setUiProvider(provider);
-                                    if (provider === 'tinyasr' && transcriptModelConfig.provider !== 'tinyasr') {
-                                        // Start from the default pack so another provider's model name
-                                        // is never saved as a TinyASR pack.
-                                        setTranscriptModelConfig({ ...transcriptModelConfig, provider, model: DEFAULT_TINYASR_PACK });
-                                    } else if (!isLocalProvider(provider)) {
+                                    if (!isLocalProvider(provider)) {
                                         // Reset the model to this provider's default so a stale
                                         // model from another provider (e.g. parakeet-*) is never
                                         // shown or saved alongside it.

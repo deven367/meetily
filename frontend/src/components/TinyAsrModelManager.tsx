@@ -96,8 +96,9 @@ export function TinyAsrModelManager({
         const current = selectedModelRef.current;
         const hasUsableSelection = !!current && modelsRef.current.some(m => m.name === current && m.status === 'Available');
         const awaited = pendingSelectRef.current === modelName;
+        const waitingOnOther = pendingSelectRef.current !== null && !awaited;
         if (awaited) pendingSelectRef.current = null;
-        const selected = (awaited || !hasUsableSelection) && (await applySelection(modelName));
+        const selected = (awaited || (!hasUsableSelection && !waitingOnOther)) && (await applySelection(modelName));
         toast.success(`${modelName} ready`, {
           description: selected ? 'Language pack downloaded and selected' : 'Language pack downloaded',
           duration: 4000,
