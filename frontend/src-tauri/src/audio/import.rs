@@ -557,6 +557,7 @@ async fn run_import<R: Runtime>(
     // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
+    let mut suppressed_script_segments: usize = 0;
 
     for (i, segment) in processable_segments.iter().enumerate() {
         if IMPORT_CANCELLED.load(Ordering::SeqCst) {
@@ -597,12 +598,16 @@ async fn run_import<R: Runtime>(
                 .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
             (text, 0.9f32)
         } else if let Some(engine) = cloud_engine.as_ref() {
-            use crate::audio::transcription::provider::TranscriptionProvider;
-            let result = engine
-                .transcribe(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Cloud transcription failed on segment {}: {}", i, e))?;
-            (result.text, 0.9f32)
+            use crate::audio::transcription::provider::{TranscriptionError, TranscriptionProvider};
+            match engine.transcribe(segment.samples.clone(), language.clone()).await {
+                Ok(result) => (result.text, 0.9f32),
+                // One noisy segment in the wrong script must not abort the job
+                Err(TranscriptionError::ScriptMismatch { .. }) => {
+                    suppressed_script_segments += 1;
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("Cloud transcription failed on segment {}: {}", i, e)),
+            }
         } else {
             let engine = whisper_engine.as_ref().unwrap();
             let (text, conf, _) = engine
@@ -637,10 +642,42 @@ async fn run_import<R: Runtime>(
         "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
         transcribed_count, processable_count, avg_confidence
     );
+    if suppressed_script_segments > 0 {
+        warn!(
+            "Skipped {} segments whose output script did not match the selected language",
+            suppressed_script_segments
+        );
+    }
 
-    if let Some(warning) = untranscribed_speech_warning(total_segments, transcribed_count) {
+    if suppressed_script_segments > 0 && transcribed_count == 0 {
+        let _ = app.emit(
+            "import-warning",
+            ImportWarning {
+                warning: format!(
+                    "Skipped all {} segment(s) in an unexpected script",
+                    suppressed_script_segments
+                ),
+                details: Some(
+                    "Segments did not match the selected language and were omitted. Check the language setting (or choose Auto Detect) and retranscribe.".to_string(),
+                ),
+            },
+        );
+    } else if let Some(warning) = untranscribed_speech_warning(total_segments, transcribed_count) {
         warn!("VAD found {} speech segments but none produced text", total_segments);
         let _ = app.emit("import-warning", warning);
+    } else if suppressed_script_segments > 0 {
+        let _ = app.emit(
+            "import-warning",
+            ImportWarning {
+                warning: format!(
+                    "Skipped {} segment(s) in an unexpected script",
+                    suppressed_script_segments
+                ),
+                details: Some(
+                    "Some segments did not match the selected language and were omitted. Check your language setting if this recording includes another language.".to_string(),
+                ),
+            },
+        );
     }
 
     // Check for cancellation

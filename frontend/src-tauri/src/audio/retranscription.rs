@@ -343,6 +343,7 @@ async fn run_retranscription<R: Runtime>(
     // Process each speech segment with progress updates
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
     let mut total_confidence = 0.0f32;
+    let mut suppressed_script_segments: usize = 0;
 
     for (i, segment) in processable_segments.iter().enumerate() {
         // Check for cancellation before each segment
@@ -381,12 +382,16 @@ async fn run_retranscription<R: Runtime>(
                 .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
             (text, 0.9f32)
         } else if let Some(engine) = cloud_engine.as_ref() {
-            use crate::audio::transcription::provider::TranscriptionProvider;
-            let result = engine
-                .transcribe(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Cloud transcription failed on segment {}: {}", i, e))?;
-            (result.text, 0.9f32)
+            use crate::audio::transcription::provider::{TranscriptionError, TranscriptionProvider};
+            match engine.transcribe(segment.samples.clone(), language.clone()).await {
+                Ok(result) => (result.text, 0.9f32),
+                // One noisy segment in the wrong script must not abort the job
+                Err(TranscriptionError::ScriptMismatch { .. }) => {
+                    suppressed_script_segments += 1;
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("Cloud transcription failed on segment {}: {}", i, e)),
+            }
         } else {
             let engine = whisper_engine.as_ref().unwrap();
             let (text, conf, _) = engine
@@ -422,6 +427,12 @@ async fn run_retranscription<R: Runtime>(
         "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
         transcribed_count, processable_count, avg_confidence
     );
+    if suppressed_script_segments > 0 {
+        warn!(
+            "Skipped {} segments whose output script did not match the selected language",
+            suppressed_script_segments
+        );
+    }
 
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
@@ -433,6 +444,12 @@ async fn run_retranscription<R: Runtime>(
     // the existing transcript with nothing, so stop before the delete below.
     if all_transcripts.is_empty() {
         warn!("Retranscription produced no text; keeping the existing transcript");
+        if suppressed_script_segments > 0 {
+            return Err(anyhow!(
+                "Retranscription produced no text: {} segments came back in a different script than the selected language. Check the language setting (or choose Auto Detect). The existing transcript was kept.",
+                suppressed_script_segments
+            ));
+        }
         return Err(anyhow!(
             "Retranscription produced no text. The existing transcript was kept."
         ));
@@ -517,6 +534,17 @@ async fn run_retranscription<R: Runtime>(
         let _ = app.emit(
             "retranscription-warning",
             serde_json::json!({ "meeting_id": meeting_id, "warning": warning, "details": details }),
+        );
+    }
+
+    if suppressed_script_segments > 0 {
+        let _ = app.emit(
+            "retranscription-warning",
+            serde_json::json!({
+                "meeting_id": meeting_id,
+                "warning": format!("Skipped {} segment(s) in an unexpected script", suppressed_script_segments),
+                "details": "Some segments did not match the selected language and were omitted. Check your language setting if this recording includes another language."
+            }),
         );
     }
 

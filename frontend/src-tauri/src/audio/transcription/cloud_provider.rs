@@ -7,6 +7,7 @@
 use super::provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
 use async_trait::async_trait;
 use log::debug;
+use std::sync::LazyLock;
 
 /// OpenAI audio transcription endpoint
 pub const OPENAI_TRANSCRIPTION_URL: &str =
@@ -36,6 +37,15 @@ const REQUEST_TIMEOUT_SECS: u64 = 300;
 /// flaky VPN/WiFi/proxy hiccup on one segment aborts the whole import.
 const MAX_ATTEMPTS: u32 = 2;
 const RETRY_DELAY_MS: u64 = 2000;
+
+/// Timeout for the single English-script retry. Live chunks are short, so a
+/// slow retry is dropped instead of stalling the transcription queue.
+const SCRIPT_RETRY_TIMEOUT_SECS: u64 = 30;
+
+/// Prompt for the English-script retry. Prompt echoes are rejected by
+/// `is_retry_prompt_echo`, so keep its distinctive phrases in sync.
+const ENGLISH_SCRIPT_RETRY_PROMPT: &str =
+    "English conversation. Transcribe spoken English in the Latin alphabet only.";
 
 /// Cloud transcription provider (OpenAI and OpenRouter)
 pub struct CloudTranscriptionProvider {
@@ -100,6 +110,81 @@ impl CloudTranscriptionProvider {
             "openrouter" => !model.is_empty() && model.contains('/'),
             "openai" => !model.contains('/') && is_openai_transcription_model(model),
             _ => false,
+        }
+    }
+
+    /// Whether one prompted retry can fix wrong-script output. Only OpenAI's
+    /// GPT-4o transcribe models treat `language` as a soft hint and accept a
+    /// steering prompt; whisper-1 and OpenRouter upstreams get no retry.
+    fn supports_english_script_retry(&self) -> bool {
+        let model = self.model.trim().to_lowercase();
+        self.provider_label == "OpenAI"
+            && !model.contains("diarize")
+            && ["gpt-4o-transcribe", "gpt-4o-mini-transcribe"]
+                .iter()
+                .any(|base| model == *base || model.starts_with(&format!("{base}-")))
+    }
+
+    /// Multipart body for one transcription request. `language` is omitted
+    /// when None so the endpoint auto-detects.
+    fn transcription_form(
+        &self,
+        wav: Vec<u8>,
+        language: Option<&str>,
+        prompt: Option<&str>,
+    ) -> reqwest::multipart::Form {
+        let mut form = reqwest::multipart::Form::new()
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(wav).file_name("audio.wav"),
+            )
+            .text("model", self.model.clone())
+            .text("response_format", "json");
+        if let Some(lang) = language {
+            form = form.text("language", lang.to_string());
+        }
+        if let Some(prompt) = prompt {
+            form = form.text("prompt", prompt.to_string());
+        }
+        form
+    }
+
+    /// One prompted retry after wrong-script output (no transport retries).
+    /// Ok holds usable English text; Err names the outcome for logs only and
+    /// never contains transcript text.
+    async fn english_script_retry(&self, wav: Vec<u8>, language: &str) -> Result<String, String> {
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .bearer_auth(&self.api_key)
+            .timeout(std::time::Duration::from_secs(SCRIPT_RETRY_TIMEOUT_SECS))
+            .multipart(self.transcription_form(wav, Some(language), Some(ENGLISH_SCRIPT_RETRY_PROMPT)))
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|_| "invalid JSON".to_string())?;
+        let text = parsed
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .trim();
+        if text.is_empty() {
+            Err("empty text".to_string())
+        } else if is_retry_prompt_echo(text) {
+            Err("prompt echo".to_string())
+        } else if is_wrong_script_for_english(text) {
+            Err("still wrong script".to_string())
+        } else {
+            Ok(text.to_string())
         }
     }
 
@@ -194,6 +279,55 @@ fn transcription_model_ids(provider: &str, body: &serde_json::Value) -> Vec<Stri
     ids
 }
 
+/// Language to send to a cloud endpoint. Meetily's "auto" sentinels are not
+/// ISO codes, so they (and blanks) become None and the field is omitted.
+fn normalize_cloud_language(language: Option<&str>) -> Option<String> {
+    let lang = language?.trim().to_lowercase();
+    match lang.as_str() {
+        "" | "auto" | "auto-translate" => None,
+        _ => Some(lang),
+    }
+}
+
+fn is_english_language(lang: Option<&str>) -> bool {
+    lang.map_or(false, |l| l == "en" || l.starts_with("en-") || l.starts_with("en_"))
+}
+
+static LETTER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\p{L}").unwrap());
+static LATIN_LETTER: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[\p{L}&&\p{Script=Latin}]").unwrap());
+
+/// Whether text is mostly non-Latin letters (>= 80%, at least 4 letters), so
+/// it cannot be an English transcript. Digits, punctuation, and combining
+/// marks are ignored; an occasional foreign name in English text passes.
+fn is_wrong_script_for_english(text: &str) -> bool {
+    let total = LETTER.find_iter(text).count();
+    let latin = LATIN_LETTER.find_iter(text).count();
+    total >= 4 && (total - latin) * 5 >= total * 4
+}
+
+/// Whether retry output is (part of) the retry prompt rather than speech.
+fn is_retry_prompt_echo(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The phrases also cover an exact echo of the whole prompt.
+    normalized == "english conversation"
+        || [
+            "transcribe spoken english",
+            "latin alphabet only",
+            "in the latin alphabet",
+            "english conversation transcribe",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+}
+
 /// Encode 16 kHz mono f32 samples as a 16-bit PCM WAV file (44-byte header).
 fn encode_wav_pcm16(samples: &[f32]) -> Vec<u8> {
     let data_size = samples.len() * 2;
@@ -271,6 +405,7 @@ impl TranscriptionProvider for CloudTranscriptionProvider {
         }
 
         let wav = encode_wav_pcm16(&audio);
+        let language = normalize_cloud_language(language.as_deref());
 
         debug!(
             "{}: uploading {:.2}s of audio to {} (model: {})",
@@ -293,18 +428,7 @@ impl TranscriptionProvider for CloudTranscriptionProvider {
             }
 
             // The request consumes the form, so it is rebuilt per attempt
-            let mut form = reqwest::multipart::Form::new()
-                .part(
-                    "file",
-                    reqwest::multipart::Part::bytes(wav.clone()).file_name("audio.wav"),
-                )
-                .text("model", self.model.clone())
-                .text("response_format", "json");
-            if let Some(lang) = &language {
-                if !lang.is_empty() {
-                    form = form.text("language", lang.clone());
-                }
-            }
+            let form = self.transcription_form(wav.clone(), language.as_deref(), None);
 
             let response = match self
                 .client
@@ -372,10 +496,43 @@ impl TranscriptionProvider for CloudTranscriptionProvider {
         let text = parsed
             .get("text")
             .and_then(|t| t.as_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim();
+
+        // gpt-4o-transcribe treats `language` as a hint and can answer short
+        // or accented English clips in Devanagari, Cyrillic, Tamil, etc.
+        if is_english_language(language.as_deref()) && is_wrong_script_for_english(text) {
+            let expected_language = language.unwrap_or_else(|| "en".to_string());
+            let duration_s = audio.len() as f64 / 16000.0;
+            if self.supports_english_script_retry() {
+                match self.english_script_retry(wav, &expected_language).await {
+                    Ok(text) => {
+                        debug!(
+                            "{}: English script retry recovered {:.2}s chunk (model: {})",
+                            self.provider_label, duration_s, self.model
+                        );
+                        return Ok(TranscriptResult {
+                            text,
+                            confidence: None,
+                            is_partial: false,
+                        });
+                    }
+                    Err(outcome) => debug!(
+                        "{}: dropped {:.2}s chunk with non-Latin output for '{}'; English script retry failed: {} (model: {})",
+                        self.provider_label, duration_s, expected_language, outcome, self.model
+                    ),
+                }
+            } else {
+                debug!(
+                    "{}: dropped {:.2}s chunk with non-Latin output for '{}' (model: {})",
+                    self.provider_label, duration_s, expected_language, self.model
+                );
+            }
+            return Err(TranscriptionError::ScriptMismatch { expected_language });
+        }
 
         Ok(TranscriptResult {
-            text: text.trim().to_string(),
+            text: text.to_string(),
             confidence: None,
             is_partial: false,
         })
@@ -402,6 +559,92 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Read one HTTP request (headers plus Content-Length body) as lossy text.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let headers_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let headers = String::from_utf8_lossy(&raw[..headers_end]).to_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while raw.len() < headers_end + content_length {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&raw[headers_end..]).into_owned()
+    }
+
+    /// Mock endpoint answering requests in order with `(status, json body)`;
+    /// requests past the script get HTTP 500. Returns the endpoint URL and
+    /// the recorded request bodies.
+    async fn mock_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            for i in 0.. {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let body = read_request(&mut socket).await;
+                recorded.lock().unwrap().push(body);
+                let (status, json) = responses
+                    .get(i)
+                    .cloned()
+                    .unwrap_or((500, r#"{"error":"unexpected request"}"#.to_string()));
+                let resp = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{json}",
+                    json.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{}", addr), requests)
+    }
+
+    fn text_json(text: &str) -> (u16, String) {
+        (200, serde_json::json!({ "text": text }).to_string())
+    }
+
+    fn provider(endpoint: &str, model: &str, label: &'static str) -> CloudTranscriptionProvider {
+        CloudTranscriptionProvider::with_endpoint(
+            endpoint,
+            "test-key".to_string(),
+            model.to_string(),
+            label,
+        )
+    }
+
+    // 125 ms of 16 kHz audio (above MIN_CLOUD_SAMPLES)
+    fn audio() -> Vec<f32> {
+        vec![0.1f32; 2000]
+    }
+
+    fn has_field(body: &str, name: &str) -> bool {
+        body.contains(&format!("name=\"{name}\""))
+    }
+
+    const HINDI: &str = "मैं आज रिपोर्ट भेजूंगा";
+    const TAMIL: &str = "நான் இன்று அறிக்கை அனுப்புகிறேன்";
+    const RUSSIAN: &str = "Я отправлю отчёт сегодня";
+
     /// A transient transport failure (first connection dropped) must be
     /// retried instead of failing the call; the second attempt succeeds.
     #[tokio::test]
@@ -414,52 +657,185 @@ mod tests {
             // so the first attempt would only fail at the 300 s request timeout.
             let (socket, _) = listener.accept().await.unwrap();
             drop(socket);
-            // Attempt 2: drain headers + Content-Length bytes of body, then answer
+            // Attempt 2: drain the request, then answer
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let n = socket.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let headers_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-            let headers = String::from_utf8_lossy(&raw[..headers_end]).to_lowercase();
-            let content_length = headers
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let mut body_have = raw.len().saturating_sub(headers_end);
-            while body_have < content_length {
-                let n = socket.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                body_have += n;
-            }
+            read_request(&mut socket).await;
             let resp = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 18\r\n\r\n{\"text\":\"retried\"}";
             socket.write_all(resp).await.unwrap();
         });
 
-        let provider = CloudTranscriptionProvider::with_endpoint(
-            &format!("http://{}", addr),
-            "test-key".to_string(),
-            "test-model".to_string(),
-            "OpenAI",
-        );
-
-        // 125 ms of 16 kHz audio (above MIN_CLOUD_SAMPLES)
-        let audio = vec![0.1f32; 2000];
-        let result = provider.transcribe(audio, None).await;
+        let provider = provider(&format!("http://{}", addr), "test-model", "OpenAI");
+        let result = provider.transcribe(audio(), None).await;
 
         let result = result.expect("transient failure on first attempt must be retried, not propagated");
         assert_eq!(result.text, "retried");
+    }
+
+    #[test]
+    fn test_normalize_cloud_language() {
+        for input in [None, Some(""), Some("   "), Some("auto"), Some("AUTO"), Some("auto-translate")] {
+            assert_eq!(normalize_cloud_language(input), None, "{input:?}");
+        }
+        assert_eq!(normalize_cloud_language(Some("en")), Some("en".to_string()));
+        assert_eq!(normalize_cloud_language(Some(" EN-US ")), Some("en-us".to_string()));
+    }
+
+    #[test]
+    fn test_is_english_language() {
+        for lang in ["en", "en-us", "en_gb"] {
+            assert!(is_english_language(Some(lang)), "{lang}");
+        }
+        for lang in [None, Some("es"), Some("eng"), Some("hi")] {
+            assert!(!is_english_language(lang), "{lang:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auto_languages_omit_language_field() {
+        for (lang, expect_field) in [("auto", false), ("auto-translate", false), ("en", true)] {
+            let (url, requests) = mock_server(vec![text_json("hello")]).await;
+            let result = provider(&url, "gpt-4o-transcribe", "OpenAI")
+                .transcribe(audio(), Some(lang.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(result.text, "hello");
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{lang}");
+            assert_eq!(has_field(&requests[0], "language"), expect_field, "{lang}");
+            assert!(!has_field(&requests[0], "prompt"), "{lang}");
+            assert!(!has_field(&requests[0], "temperature"), "{lang}");
+        }
+    }
+
+    #[test]
+    fn test_is_wrong_script_for_english() {
+        for text in [
+            HINDI,
+            TAMIL,
+            RUSSIAN,
+            "Я надішлю звіт сьогодні",               // Ukrainian
+            "నేను ఈరోజు నివేదిక పంపుతాను",           // Telugu
+            "ನಾನು ಇಂದು ವರದಿ ಕಳುಹಿಸುತ್ತೇನೆ",         // Kannada
+            "ഞാൻ ഇന്ന് റിപ്പോർട്ട് അയയ്ക്കും",       // Malayalam
+            "سأرسل التقرير اليوم",                    // Arabic
+            "我今天会发送报告",                         // Chinese
+            "今日レポートを送ります",                   // Japanese
+        ] {
+            assert!(is_wrong_script_for_english(text), "{text}");
+        }
+        for text in [
+            "We will send the report today.",
+            "café naïve résumé",
+            "ok",
+            "yes",
+            "अरे", // fewer than 4 letters (vowel signs are marks)
+            "",
+            "123, 456 — 7.89!",
+            "We presented the report in Москва today",
+        ] {
+            assert!(!is_wrong_script_for_english(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_supports_english_script_retry() {
+        for model in ["gpt-4o-transcribe", "gpt-4o-transcribe-2025-03-20", "gpt-4o-mini-transcribe", " GPT-4o-Transcribe "] {
+            assert!(provider("http://x", model, "OpenAI").supports_english_script_retry(), "{model}");
+        }
+        for model in ["whisper-1", "gpt-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-transcriber"] {
+            assert!(!provider("http://x", model, "OpenAI").supports_english_script_retry(), "{model}");
+        }
+        for model in ["openai/gpt-4o-transcribe", "gpt-4o-transcribe", "openai/whisper-1"] {
+            assert!(!provider("http://x", model, "OpenRouter").supports_english_script_retry(), "{model}");
+        }
+    }
+
+    #[test]
+    fn test_is_retry_prompt_echo() {
+        for text in [
+            ENGLISH_SCRIPT_RETRY_PROMPT,
+            "english conversation transcribe spoken english in the latin alphabet only",
+            "ENGLISH CONVERSATION!!! Transcribe spoken English, in the Latin alphabet only...",
+            "Transcribe spoken English in the Latin alphabet.",
+            "English conversation.",
+            "  english   conversation ",
+        ] {
+            assert!(is_retry_prompt_echo(text), "{text}");
+        }
+        for text in [
+            "We had an English conversation about the roadmap.",
+            "Please send the report today.",
+            "The Latin course starts Monday.",
+        ] {
+            assert!(!is_retry_prompt_echo(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wrong_script_retry_recovers_english() {
+        let (url, requests) =
+            mock_server(vec![text_json(HINDI), text_json(" I will send the report today. ")]).await;
+        let result = provider(&url, "gpt-4o-transcribe", "OpenAI")
+            .transcribe(audio(), Some("en".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(result.text, "I will send the report today.");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!has_field(&requests[0], "prompt"));
+        assert!(has_field(&requests[1], "prompt"));
+        assert!(requests[1].contains(ENGLISH_SCRIPT_RETRY_PROMPT));
+        assert!(has_field(&requests[1], "language") && requests[1].contains("\r\n\r\nen\r\n"));
+    }
+
+    /// A failed retry of any kind ends in ScriptMismatch after exactly 2 requests.
+    #[tokio::test]
+    async fn test_wrong_script_retry_failures_are_script_mismatch() {
+        for (first, retry) in [
+            (TAMIL, text_json(ENGLISH_SCRIPT_RETRY_PROMPT)),
+            (RUSSIAN, text_json(RUSSIAN)),
+            (HINDI, (429, r#"{"error":"rate limited"}"#.to_string())),
+            (HINDI, (200, "not json".to_string())),
+            (HINDI, text_json("   ")),
+        ] {
+            let (url, requests) = mock_server(vec![text_json(first), retry.clone()]).await;
+            let result = provider(&url, "gpt-4o-mini-transcribe", "OpenAI")
+                .transcribe(audio(), Some("en".to_string()))
+                .await;
+            assert!(
+                matches!(&result, Err(TranscriptionError::ScriptMismatch { expected_language }) if expected_language == "en"),
+                "{retry:?}: {result:?}"
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2, "{retry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wrong_script_without_retry_support_is_script_mismatch() {
+        for (model, label) in [("whisper-1", "OpenAI"), ("openai/gpt-4o-transcribe", "OpenRouter")] {
+            let (url, requests) = mock_server(vec![text_json(HINDI)]).await;
+            let result = provider(&url, model, label)
+                .transcribe(audio(), Some("en".to_string()))
+                .await;
+            assert!(
+                matches!(result, Err(TranscriptionError::ScriptMismatch { .. })),
+                "{model}"
+            );
+            assert_eq!(requests.lock().unwrap().len(), 1, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auto_language_accepts_non_latin_output() {
+        let (url, requests) = mock_server(vec![text_json(HINDI)]).await;
+        let result = provider(&url, "gpt-4o-transcribe", "OpenAI")
+            .transcribe(audio(), Some("auto".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(result.text, HINDI);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!has_field(&requests[0], "language"));
     }
 
     #[test]

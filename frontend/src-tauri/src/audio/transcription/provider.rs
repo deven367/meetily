@@ -16,6 +16,9 @@ pub enum TranscriptionError {
     AudioTooShort { samples: usize, minimum: usize },
     EngineFailed(String),
     UnsupportedLanguage(String),
+    /// Output was in a script that cannot be the expected language (e.g.
+    /// Devanagari for English); the chunk is dropped rather than shown.
+    ScriptMismatch { expected_language: String },
 }
 
 impl std::fmt::Display for TranscriptionError {
@@ -31,6 +34,11 @@ impl std::fmt::Display for TranscriptionError {
             Self::UnsupportedLanguage(lang) => {
                 write!(f, "Language '{}' is not supported by this provider", lang)
             }
+            Self::ScriptMismatch { expected_language } => write!(
+                f,
+                "Transcript output script did not match expected language '{}'",
+                expected_language
+            ),
         }
     }
 }
