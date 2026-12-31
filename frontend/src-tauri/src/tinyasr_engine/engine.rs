@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 /// Auto-detected languages are remembered for the session only from clips this long (2 s),
@@ -36,7 +36,6 @@ pub struct TinyAsrModelInfo {
     pub languages: Vec<String>,
     pub popular: bool,
     pub status: TinyAsrModelStatus,
-    pub description: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,9 +65,8 @@ pub type Snapshot = (Arc<LoadedPack>, Option<Arc<tinyasr::lid::Model>>);
 
 pub struct TinyAsrEngine {
     models_dir: PathBuf,
-    loaded: RwLock<Option<Snapshot>>,
-    /// Serializes load/unload/delete so two loads never race.
-    lifecycle: Mutex<()>,
+    /// The loaded pack; held across a load so load/unload/delete never race.
+    loaded: Mutex<Option<Snapshot>>,
     /// Serializes shared-asset downloads, which every pack download may need.
     shared_assets: Mutex<()>,
     downloads: std::sync::Mutex<HashMap<String, Arc<DownloadState>>>,
@@ -113,8 +111,7 @@ impl TinyAsrEngine {
             .map_err(|e| anyhow!("Failed to create TinyASR models directory: {}", e))?;
         Ok(Self {
             models_dir,
-            loaded: RwLock::new(None),
-            lifecycle: Mutex::new(()),
+            loaded: Mutex::new(None),
             shared_assets: Mutex::new(()),
             downloads: Default::default(),
             failures: Default::default(),
@@ -154,9 +151,9 @@ impl TinyAsrEngine {
     /// Loads `name` (kept if already loaded) and returns its snapshot.
     pub async fn load_model(&self, name: &str) -> Result<Snapshot> {
         let pack = catalog::find_pack(name).ok_or_else(|| anyhow!("Unknown TinyASR pack '{}'", name))?;
-        let _lifecycle = self.lifecycle.lock().await;
-        if let Some(loaded) = self.loaded.read().await.as_ref().filter(|(p, _)| p.name == name) {
-            return Ok(loaded.clone());
+        let mut loaded = self.loaded.lock().await;
+        if let Some(current) = loaded.as_ref().filter(|(p, _)| p.name == name) {
+            return Ok(current.clone());
         }
 
         let asr_path = self.models_dir.join(pack.file_name());
@@ -171,10 +168,10 @@ impl TinyAsrEngine {
         }
 
         // Free the previous pack before reading the next one (sessions keep their own snapshot)
-        self.loaded.write().await.take();
+        loaded.take();
         let threads = default_threads();
         // Err((pack file at fault, error)) so only a bad pack file is marked corrupted
-        let loaded = tokio::task::spawn_blocking(move || -> std::result::Result<_, (bool, anyhow::Error)> {
+        let result = tokio::task::spawn_blocking(move || -> std::result::Result<_, (bool, anyhow::Error)> {
             let asr = std::fs::read(&asr_path).map_err(|e| (false, anyhow!("Failed to read pack file: {}", e)))?;
             let vad = std::fs::read(&vad_path).map_err(|e| (false, anyhow!("Failed to read VAD model: {}", e)))?;
             let mut models = match tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &vad }) {
@@ -211,8 +208,8 @@ impl TinyAsrEngine {
         .await
         .map_err(|e| anyhow!("TinyASR load task failed: {}", e))?;
 
-        let (models, langs, lid) = match loaded {
-            Ok(loaded) => loaded,
+        let (models, langs, lid) = match result {
+            Ok(result) => result,
             Err((pack_corrupted, e)) => {
                 if pack_corrupted {
                     lock(&self.corrupted).insert(name.to_string());
@@ -229,25 +226,16 @@ impl TinyAsrEngine {
             lid.is_some()
         );
         let snapshot: Snapshot = (Arc::new(LoadedPack { name: name.to_string(), models: Arc::new(models), langs }), lid);
-        *self.loaded.write().await = Some(snapshot.clone());
+        *loaded = Some(snapshot.clone());
         Ok(snapshot)
     }
 
     pub async fn unload_model(&self) -> bool {
-        let _lifecycle = self.lifecycle.lock().await;
-        let unloaded = self.loaded.write().await.take().is_some();
+        let unloaded = self.loaded.lock().await.take().is_some();
         if unloaded {
             log::info!("TinyASR pack unloaded");
         }
         unloaded
-    }
-
-    pub async fn get_current_model(&self) -> Option<String> {
-        self.loaded.read().await.as_ref().map(|(p, _)| p.name.clone())
-    }
-
-    pub async fn is_model_loaded(&self) -> bool {
-        self.loaded.read().await.is_some()
     }
 
     pub async fn delete_model(&self, name: &str) -> Result<()> {
@@ -255,12 +243,10 @@ impl TinyAsrEngine {
         if lock(&self.downloads).contains_key(name) {
             return Err(anyhow!("TinyASR pack '{}' is downloading", name));
         }
-        let _lifecycle = self.lifecycle.lock().await;
-        let mut loaded = self.loaded.write().await;
+        let mut loaded = self.loaded.lock().await;
         if loaded.as_ref().is_some_and(|(p, _)| p.name == name) {
             loaded.take();
         }
-        drop(loaded);
         // Shared assets stay: other packs use them
         match tokio::fs::remove_file(self.models_dir.join(pack.file_name())).await {
             Ok(()) => {}
@@ -418,11 +404,6 @@ fn model_info(pack: &Pack, status: TinyAsrModelStatus) -> TinyAsrModelInfo {
         name: pack.name.to_string(),
         display_name: format!("TinyASR {}", languages.join(" · ").to_uppercase()),
         size_mb: pack.gz_size.div_ceil(1024 * 1024) as u32,
-        description: format!(
-            "Compact INT4 model for {} language{}; runs fully on-device on the CPU",
-            languages.len(),
-            if languages.len() == 1 { "" } else { "s" }
-        ),
         languages,
         popular: pack.popular,
         status,
@@ -752,8 +733,6 @@ mod tests {
         assert_eq!(status("fr-de"), TinyAsrModelStatus::Missing);
         assert!(engine.load_model("../fr-de").await.is_err());
         assert!(engine.load_model("ko").await.err().unwrap().to_string().contains("not downloaded"));
-        assert!(!engine.is_model_loaded().await);
-        assert_eq!(engine.get_current_model().await, None);
         assert!(!engine.unload_model().await);
 
         // Download reservations: one per pack, released on drop, cancellable while held
@@ -823,15 +802,15 @@ mod tests {
         println!("runtime langs: {:?}, language ID loaded: {}", snapshot.0.models.langs(), snapshot.1.is_some());
         assert!(snapshot.0.models.langs().contains(&"en"));
         assert!(snapshot.1.is_some(), "tinylid.bin must load");
+        assert!(snapshot.0.check_language(Some("en")).is_ok());
+        assert!(snapshot.0.check_language(Some("ja")).is_err());
         let provider = TinyAsrProvider::new(snapshot);
         assert!(!provider.is_cloud(), "TinyASR must never take the cloud refresh path");
-        assert!(provider.check_language(Some("en")).is_ok());
-        assert!(provider.check_language(Some("ja")).is_err());
 
         // The provider's snapshot survives the engine unloading and deleting the pack
         assert!(engine.unload_model().await);
         engine.delete_model("en-es-it-pt").await.unwrap();
-        assert!(!engine.is_model_loaded().await);
+        assert!(!engine.unload_model().await);
 
         // 2 s synthetic clip: a 220 Hz tone with a little noise
         let audio: Vec<f32> = (0..32_000)

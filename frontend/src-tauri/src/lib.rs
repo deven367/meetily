@@ -870,15 +870,10 @@ pub fn run() {
             // TinyASR engine commands
             tinyasr_engine::commands::tinyasr_init,
             tinyasr_engine::commands::tinyasr_get_available_models,
-            tinyasr_engine::commands::tinyasr_load_model,
-            tinyasr_engine::commands::tinyasr_get_current_model,
-            tinyasr_engine::commands::tinyasr_is_model_loaded,
             tinyasr_engine::commands::tinyasr_has_available_models,
-            tinyasr_engine::commands::tinyasr_validate_model_ready,
             tinyasr_engine::commands::tinyasr_download_model,
             tinyasr_engine::commands::tinyasr_cancel_download,
             tinyasr_engine::commands::tinyasr_delete_model,
-            tinyasr_engine::commands::tinyasr_get_models_directory,
             tinyasr_engine::commands::tinyasr_open_models_folder,
             // Parallel processing commands
             whisper_engine::parallel_commands::initialize_parallel_processor,

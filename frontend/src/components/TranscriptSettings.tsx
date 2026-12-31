@@ -304,7 +304,6 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             <TinyAsrModelManager
                                 selectedModel={transcriptModelConfig.provider === 'tinyasr' ? transcriptModelConfig.model : undefined}
                                 onModelSelect={handleTinyAsrModelSelect}
-                                autoSave={true}
                             />
                         </div>
                     )}
