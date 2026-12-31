@@ -81,6 +81,21 @@ async fn configured_pack<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     }
 }
 
+/// The pack `ensure_model_loaded` would load, without loading it or checking that a
+/// named pack is usable: `pack_name`, else the configured pack, else the first downloaded one.
+pub async fn resolve_pack_name<R: Runtime>(app: &AppHandle<R>, pack_name: Option<&str>) -> Result<String, String> {
+    match pack_name.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(pack) => Ok(pack.to_string()),
+        None => match configured_pack(app).await {
+            Some(pack) => Ok(pack),
+            None => {
+                let engine = init_engine()?;
+                select_pack(None, &available_packs(&engine))
+            }
+        },
+    }
+}
+
 /// Loads `pack_name` exactly (else the configured pack, else the first downloaded one)
 /// and returns its snapshot for one session's provider.
 pub async fn ensure_model_loaded<R: Runtime>(app: &AppHandle<R>, pack_name: Option<&str>) -> Result<Snapshot, String> {

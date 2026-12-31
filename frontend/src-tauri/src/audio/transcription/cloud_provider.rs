@@ -67,6 +67,11 @@ impl CloudTranscriptionProvider {
         Self::with_endpoint(endpoint, api_key, model, label)
     }
 
+    /// The model this provider sends requests to.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// Shared constructor (also used by tests with a local endpoint)
     fn with_endpoint(endpoint: &str, api_key: String, model: String, label: &'static str) -> Self {
         let client = reqwest::Client::builder()

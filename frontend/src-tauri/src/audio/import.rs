@@ -4,6 +4,7 @@ use crate::api::TranscriptSegment;
 use crate::audio::decoder::{decode_audio_file_with_progress, measure_audio_duration};
 use crate::audio::vad::get_speech_chunks_with_progress;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::database::repositories::transcript_version::{begin_immediate, TranscriptVersionsRepository};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
@@ -21,7 +22,7 @@ use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, unwritten_files_warning, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
-use super::retranscription::is_cloud_provider;
+use super::retranscription::{engine_provider, is_cloud_provider};
 
 /// Global flag to track if import is in progress
 static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -296,7 +297,7 @@ pub async fn start_import<R: Runtime>(
     // Unload the engine after the batch job (success, failure, or cancellation).
     // A cloud job loaded none, so any loaded engine belongs to someone else.
     if !use_cloud {
-        super::common::unload_engine_after_batch(provider.as_deref()).await;
+        super::common::unload_engine_after_batch(Some(engine_provider(provider.as_deref()))).await;
     }
 
     // Guard will automatically clear flag on drop
@@ -349,9 +350,10 @@ async fn run_import<R: Runtime>(
     );
 
     // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
-    let use_tinyasr = provider.as_deref() == Some("tinyasr");
-    let use_cloud = is_cloud_provider(provider.as_deref());
+    let engine = engine_provider(provider.as_deref());
+    let use_parakeet = engine == "parakeet";
+    let use_tinyasr = engine == "tinyasr";
+    let use_cloud = is_cloud_provider(Some(engine));
 
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
@@ -510,24 +512,46 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
+    // The model that transcribes, resolved before loading it so the saved version is
+    // labelled with exactly what was requested, not read back from a shared engine
+    let used_model = if total_segments > 0 {
+        let pool = app
+            .try_state::<AppState>()
+            .ok_or_else(|| anyhow!("App state not available"))?
+            .db_manager
+            .pool()
+            .clone();
+        Some(match (engine, model.as_deref()) {
+            ("tinyasr", _) => crate::tinyasr_engine::commands::resolve_pack_name(&app, model.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?,
+            ("openai" | "openrouter", _) => super::common::resolve_cloud_model(&pool, engine, model.as_deref()).await?,
+            (_, Some(m)) => m.to_string(),
+            ("parakeet", None) => get_configured_model(&app, "parakeet").await?,
+            (_, None) => get_configured_model(&app, "whisper").await?,
+        })
+    } else {
+        None
+    };
+    let requested_model = used_model.as_deref();
+
     // Initialize the appropriate engine
     let whisper_engine = if !use_parakeet && !use_tinyasr && !use_cloud && total_segments > 0 {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
+        Some(get_or_init_whisper(&app, requested_model).await?)
     } else {
         None
     };
     let parakeet_engine = if use_parakeet && total_segments > 0 {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+        Some(get_or_init_parakeet(&app, requested_model).await?)
     } else {
         None
     };
     // Trait-based engines (cloud, TinyASR) share one transcription path below
     let provider_engine: Option<Arc<dyn crate::audio::transcription::TranscriptionProvider>> =
         if use_cloud && total_segments > 0 {
-            let provider_id = provider.clone().unwrap();
-            Some(get_or_init_cloud_provider(&app, &provider_id, model.as_deref()).await?)
+            Some(get_or_init_cloud_provider(&app, engine, requested_model).await?)
         } else if use_tinyasr && total_segments > 0 {
-            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, model.as_deref())
+            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, requested_model)
                 .await
                 .map_err(|e| anyhow!(e))?;
             let tinyasr = crate::audio::transcription::TinyAsrProvider::new(snapshot);
@@ -709,6 +733,8 @@ async fn run_import<R: Runtime>(
         &title,
         &segments,
         meeting_folder.to_string_lossy().to_string(),
+        used_model.as_deref().map(|m| (engine, m, language.as_deref())),
+        duration_seconds,
     )
     .await?;
 
@@ -760,19 +786,23 @@ fn emit_progress<R: Runtime>(app: &AppHandle<R>, stage: &str, progress: u32, mes
 }
 
 
-/// Create a new meeting with transcripts in the database
+/// Create a new meeting with transcripts in the database. With `version`
+/// (provider, model, language), the transcript is also saved as the meeting's
+/// active transcript version, in the same transaction.
 async fn create_meeting_with_transcripts(
     pool: &sqlx::SqlitePool,
     title: &str,
     segments: &[TranscriptSegment],
     folder_path: String,
+    version: Option<(&str, &str, Option<&str>)>,
+    duration_seconds: f64,
 ) -> Result<String> {
     let meeting_id = format!("meeting-{}", Uuid::new_v4());
     let now = chrono::Utc::now();
 
     // Start transaction
     let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
+    let mut tx = begin_immediate(&mut conn)
         .await
         .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
 
@@ -790,22 +820,33 @@ async fn create_meeting_with_transcripts(
     .await
     .map_err(|e| anyhow!("Failed to create meeting: {}", e))?;
 
-    // Insert transcripts
-    for segment in segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+    match version.filter(|_| !segments.is_empty()) {
+        // Inserts the transcripts too
+        Some((provider, model, language)) => {
+            TranscriptVersionsRepository::upsert_active_version_and_replace_transcripts(
+                &mut tx, &meeting_id, Some(provider), model, language, segments, Some(duration_seconds),
+            )
+            .await
+            .map_err(|e| anyhow!("Failed to save transcript version: {}", e))?;
+        }
+        None => {
+            for segment in segments {
+                sqlx::query(
+                    "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&segment.id)
+                .bind(&meeting_id)
+                .bind(&segment.text)
+                .bind(&segment.timestamp)
+                .bind(segment.audio_start_time)
+                .bind(segment.audio_end_time)
+                .bind(segment.duration)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+            }
+        }
     }
 
     tx.commit()

@@ -246,6 +246,32 @@ pub(crate) fn split_segment_at_silence(
 /// model is only honored when it was saved for this provider and is still a
 /// valid model id for it — stale values (e.g. the old 'gpt-4o') and
 /// provider/model cross-contamination fall through to the default.
+/// The model a cloud batch job uses: the requested one, else the saved model when it
+/// belongs to this provider and is valid for it, else the provider's default.
+pub async fn resolve_cloud_model(
+    pool: &sqlx::SqlitePool,
+    provider_id: &str,
+    requested_model: Option<&str>,
+) -> Result<String> {
+    use crate::audio::transcription::cloud_provider::CloudTranscriptionProvider;
+
+    if let Some(m) = requested_model.filter(|m| !m.trim().is_empty()) {
+        return Ok(m.to_string());
+    }
+    let configured: Option<(String, String)> = sqlx::query_as(
+        "SELECT provider, model FROM transcript_settings WHERE id = '1'",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to query transcript config: {}", e))?;
+
+    Ok(configured
+        .filter(|(saved_provider, _)| saved_provider == provider_id)
+        .map(|(_, model)| model)
+        .filter(|m| !m.trim().is_empty() && CloudTranscriptionProvider::is_valid_model(provider_id, m))
+        .unwrap_or_else(|| CloudTranscriptionProvider::default_model(provider_id)))
+}
+
 pub async fn get_or_init_cloud_provider<R: Runtime>(
     app: &AppHandle<R>,
     provider_id: &str,
@@ -258,20 +284,6 @@ pub async fn get_or_init_cloud_provider<R: Runtime>(
         .try_state::<AppState>()
         .ok_or_else(|| anyhow::anyhow!("App state not available"))?;
     let pool = app_state.db_manager.pool();
-
-    // Saved transcript settings (model fallback)
-    let configured: Option<(String, String)> = sqlx::query_as(
-        "SELECT provider, model FROM transcript_settings WHERE id = '1'",
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| anyhow::anyhow!("Failed to query transcript config: {}", e))?;
-
-    let configured_model = configured
-        .filter(|(saved_provider, _)| saved_provider == provider_id)
-        .map(|(_, model)| model)
-        .filter(|m| !m.trim().is_empty())
-        .filter(|m| CloudTranscriptionProvider::is_valid_model(provider_id, m));
 
     // API key for the cloud provider
     let api_key = SettingsRepository::get_transcript_api_key(pool, provider_id)
@@ -290,11 +302,7 @@ pub async fn get_or_init_cloud_provider<R: Runtime>(
             )
         })?;
 
-    let model = match requested_model {
-        Some(m) if !m.trim().is_empty() => m.to_string(),
-        _ if let Some(m) = configured_model => m,
-        _ => CloudTranscriptionProvider::default_model(provider_id),
-    };
+    let model = resolve_cloud_model(pool, provider_id, requested_model).await?;
 
     info!(
         "Using cloud transcription: provider={}, model={}",

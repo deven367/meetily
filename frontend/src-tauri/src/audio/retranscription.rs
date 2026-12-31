@@ -5,6 +5,7 @@ use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, get_or_init_cloud_provider, split_segment_at_silence, unwritten_files_warning, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::database::repositories::transcript_version::{begin_immediate, TranscriptVersionInfo, TranscriptVersionsRepository};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
@@ -68,6 +69,9 @@ pub struct RetranscriptionResult {
     pub segments_count: usize,
     pub duration_seconds: f64,
     pub language: Option<String>,
+    /// A saved transcript was switched to instead of transcribing
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 /// Error during retranscription
@@ -80,7 +84,20 @@ pub struct RetranscriptionError {
 /// Whether a batch job with this provider runs in the cloud and therefore never
 /// loads a local Whisper or Parakeet engine. Any other value means a local engine.
 pub(super) fn is_cloud_provider(provider: Option<&str>) -> bool {
-    matches!(provider, Some("openai") | Some("openrouter"))
+    matches!(engine_provider(provider), "openai" | "openrouter")
+}
+
+/// The engine a batch job with this provider runs, as the dispatch in
+/// `run_retranscription` and import picks it: anything unrecognised runs Whisper.
+/// Case and surrounding whitespace are ignored, as in `normalize_provider`.
+pub(super) fn engine_provider(provider: Option<&str>) -> &'static str {
+    match provider.unwrap_or("").trim().to_lowercase().as_str() {
+        "parakeet" => "parakeet",
+        "tinyasr" => "tinyasr",
+        "openai" => "openai",
+        "openrouter" => "openrouter",
+        _ => "whisper",
+    }
 }
 
 /// Check if retranscription is currently in progress
@@ -101,20 +118,47 @@ pub async fn start_retranscription<R: Runtime>(
     language: Option<String>,
     model: Option<String>,
     provider: Option<String>,
+    force: Option<bool>,
 ) -> Result<RetranscriptionResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
+    let guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
+    start_retranscription_with_guard(app, meeting_id, meeting_folder_path, language, model, provider, force, guard).await
+}
 
+/// `start_retranscription` for a caller that already holds the guard, so no other job
+/// can start between its check and this one.
+#[allow(clippy::too_many_arguments)]
+async fn start_retranscription_with_guard<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    meeting_folder_path: String,
+    language: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    force: Option<bool>,
+    _guard: RetranscriptionGuard,
+) -> Result<RetranscriptionResult> {
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_cloud = is_cloud_provider(provider.as_deref());
-    let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider.clone()).await;
+    let mut engine_invoked = false;
+    let result = run_retranscription(
+        app.clone(),
+        meeting_id.clone(),
+        meeting_folder_path,
+        language,
+        model,
+        provider.clone(),
+        force.unwrap_or(false),
+        &mut engine_invoked,
+    )
+    .await;
 
-    // Unload the engine after the batch job (success, failure, or cancellation).
-    // A cloud job loaded none, so any loaded engine belongs to someone else.
-    if !use_cloud {
-        super::common::unload_engine_after_batch(provider.as_deref()).await;
+    // Unload the engine after the batch job (success, failure, or cancellation), but only
+    // if this job got as far as loading a local one: otherwise (cloud, a saved transcript,
+    // an early error) any loaded engine belongs to someone else.
+    if engine_invoked {
+        super::common::unload_engine_after_batch(Some(engine_provider(provider.as_deref()))).await;
     }
 
     // Guard will automatically clear flag on drop
@@ -128,7 +172,8 @@ pub async fn start_retranscription<R: Runtime>(
                     "meeting_id": res.meeting_id,
                     "segments_count": res.segments_count,
                     "duration_seconds": res.duration_seconds,
-                    "language": res.language
+                    "language": res.language,
+                    "from_cache": res.from_cache
                 }),
             );
         }
@@ -186,19 +231,51 @@ async fn run_retranscription<R: Runtime>(
     language: Option<String>,
     model: Option<String>,
     provider: Option<String>,
+    force: bool,
+    // Set once a local engine may have been loaded, so the caller knows to unload it
+    engine_invoked: &mut bool,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
-    let audio_path = find_audio_file(&folder_path)?;
 
     // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
-    let use_tinyasr = provider.as_deref() == Some("tinyasr");
-    let use_cloud = is_cloud_provider(provider.as_deref());
+    let version_provider = engine_provider(provider.as_deref());
+    let use_parakeet = version_provider == "parakeet";
+    let use_tinyasr = version_provider == "tinyasr";
+    let use_cloud = is_cloud_provider(Some(version_provider));
 
     info!(
-        "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
-        meeting_id, language, model, provider
+        "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}, force {}",
+        meeting_id, language, model, provider, force
     );
+
+    let pool = app
+        .try_state::<AppState>()
+        .ok_or_else(|| anyhow!("App state not available"))?
+        .db_manager
+        .pool()
+        .clone();
+
+    // The model this job transcribes with, resolved as the engine loaders below would,
+    // before any audio work: it is the saved-transcript key, and the loaders get it as is
+    let resolved_model = resolve_batch_model(&app, &pool, version_provider, model.as_deref()).await?;
+
+    if !force {
+        let cached = TranscriptVersionsRepository::find_version(
+            &pool,
+            &meeting_id,
+            Some(version_provider),
+            &resolved_model,
+            language.as_deref(),
+        )
+        .await
+        .map_err(|e| anyhow!("Failed to look up saved transcripts: {}", e))?;
+        if let Some(version) = cached {
+            info!("Using saved transcript version {} for meeting {}", version.id, meeting_id);
+            return use_saved_version(&app, &pool, meeting_id, &folder_path, &version.id, language).await;
+        }
+    }
+
+    let audio_path = find_audio_file(&folder_path)?;
 
     // Emit progress: decoding
     emit_progress(&app, &meeting_id, "decoding", 5, "Decoding audio file...");
@@ -297,23 +374,23 @@ async fn run_retranscription<R: Runtime>(
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
     // Initialize the appropriate engine once (not per-segment)
+    *engine_invoked = !use_cloud;
     let whisper_engine = if !use_parakeet && !use_tinyasr && !use_cloud {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
+        Some(get_or_init_whisper(&app, Some(&resolved_model)).await?)
     } else {
         None
     };
     let parakeet_engine = if use_parakeet {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+        Some(get_or_init_parakeet(&app, Some(&resolved_model)).await?)
     } else {
         None
     };
     // Trait-based engines (cloud, TinyASR) share one transcription path below
     let provider_engine: Option<Arc<dyn crate::audio::transcription::TranscriptionProvider>> =
         if use_cloud {
-            let provider_id = provider.clone().unwrap();
-            Some(get_or_init_cloud_provider(&app, &provider_id, model.as_deref()).await?)
+            Some(get_or_init_cloud_provider(&app, version_provider, Some(&resolved_model)).await?)
         } else if use_tinyasr {
-            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, model.as_deref())
+            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, Some(&resolved_model))
                 .await
                 .map_err(|e| anyhow!(e))?;
             let tinyasr = crate::audio::transcription::TinyAsrProvider::new(snapshot);
@@ -468,40 +545,24 @@ async fn run_retranscription<R: Runtime>(
     // Create transcript segments with proper timestamps from VAD
     let segments = create_transcript_segments(&all_transcripts);
 
-    // Save to database
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
-    // Wrap delete+insert+update in a transaction to prevent data loss
-    let pool = app_state.db_manager.pool();
+    // Save as the active version and replace `transcripts` in one transaction; a
+    // transcript from before versioning is kept as the "original" version first
     let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
+    let mut tx = begin_immediate(&mut conn)
         .await
         .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
 
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
+    TranscriptVersionsRepository::upsert_active_version_and_replace_transcripts(
+        &mut tx,
+        &meeting_id,
+        Some(version_provider),
+        &resolved_model,
+        language.as_deref(),
+        &segments,
+        Some(duration_seconds),
+    )
+    .await
+    .map_err(|e| anyhow!("Failed to save transcripts: {}", e))?;
 
     tx.commit().await
         .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
@@ -563,6 +624,109 @@ async fn run_retranscription<R: Runtime>(
         segments_count: segments.len(),
         duration_seconds,
         language,
+        from_cache: false,
+    })
+}
+
+/// The model a batch job with `provider` (from `engine_provider`) transcribes with,
+/// resolved exactly as its engine loader resolves a missing model.
+async fn resolve_batch_model<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<String> {
+    match (provider, model) {
+        ("tinyasr", _) => crate::tinyasr_engine::commands::resolve_pack_name(app, model)
+            .await
+            .map_err(|e| anyhow!(e)),
+        ("openai" | "openrouter", _) => super::common::resolve_cloud_model(pool, provider, model).await,
+        (_, Some(m)) => Ok(m.to_string()),
+        ("parakeet", None) => get_configured_parakeet_model(app).await,
+        (_, None) => get_configured_whisper_model(app).await,
+    }
+}
+
+/// User-facing message for a saved transcript that could not be activated.
+fn activation_error(e: sqlx::Error) -> String {
+    match e {
+        sqlx::Error::RowNotFound => "The saved transcript was not found".to_string(),
+        sqlx::Error::Protocol(msg) => msg,
+        other => format!("Failed to switch transcripts: {}", other),
+    }
+}
+
+/// Best-effort refresh of the meeting folder's transcripts.json after a switch.
+/// Returns the (warning, details) to show when the file could not be written.
+fn refresh_transcripts_json(folder: &Path, segments: &[crate::api::TranscriptSegment]) -> Option<(String, String)> {
+    if !folder.is_dir() {
+        return None;
+    }
+    let e = write_transcripts_json(folder, segments).err()?;
+    warn!("Failed to write transcripts.json: {}", e);
+    unwritten_files_warning(&["transcripts.json"])
+}
+
+/// After a switch, refreshes transcripts.json in the meeting's folder (from `meetings`,
+/// else `fallback`) off the async runtime. Returns the warning to show if it failed.
+async fn refresh_meeting_transcripts_json(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    fallback: Option<PathBuf>,
+    segments: Vec<crate::api::TranscriptSegment>,
+) -> Option<(String, String)> {
+    let folder: Option<String> = sqlx::query_scalar::<_, Option<String>>("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(meeting_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Failed to read the meeting folder after a transcript switch: {}", e);
+            None
+        })
+        .flatten();
+    let folder = folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from).or(fallback)?;
+    tokio::task::spawn_blocking(move || refresh_transcripts_json(&folder, &segments))
+        .await
+        .unwrap_or_else(|e| {
+            warn!("transcripts.json refresh task failed: {}", e);
+            unwritten_files_warning(&["transcripts.json"])
+        })
+}
+
+/// Cache hit: switch to the saved version. No audio is decoded and no engine is loaded.
+async fn use_saved_version<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    meeting_id: String,
+    folder: &Path,
+    version_id: &str,
+    language: Option<String>,
+) -> Result<RetranscriptionResult> {
+    emit_progress(app, &meeting_id, "saving", 50, "Loading saved transcript...");
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+    let (version, segments) = TranscriptVersionsRepository::activate_version(pool, &meeting_id, version_id)
+        .await
+        .map_err(|e| anyhow!(activation_error(e)))?;
+    let segments_count = segments.len();
+
+    if let Some((warning, details)) =
+        refresh_meeting_transcripts_json(pool, &meeting_id, Some(folder.to_path_buf()), segments).await
+    {
+        let _ = app.emit(
+            "retranscription-warning",
+            serde_json::json!({ "meeting_id": meeting_id, "warning": warning, "details": details }),
+        );
+    }
+
+    emit_progress(app, &meeting_id, "complete", 100, "Loaded saved transcript");
+    Ok(RetranscriptionResult {
+        meeting_id,
+        segments_count,
+        duration_seconds: version.duration_seconds.unwrap_or(0.0),
+        language,
+        from_cache: true,
     })
 }
 
@@ -852,25 +1016,27 @@ pub async fn start_retranscription_command<R: Runtime>(
     language: Option<String>,
     model: Option<String>,
     provider: Option<String>,
+    // Transcribe even when a saved transcript for this model and language exists
+    force: Option<bool>,
 ) -> Result<RetranscriptionStarted, String> {
 
-    // Check if retranscription is already in progress (guard will be acquired in start_retranscription)
-    if RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("Retranscription already in progress".to_string());
-    }
+    // Taken before spawning so two quick starts cannot both pass; the task releases it
+    let guard = RetranscriptionGuard::acquire()?;
 
     // Clone values for the spawned task
     let meeting_id_clone = meeting_id.clone();
 
     // Spawn the retranscription in a background task
     tauri::async_runtime::spawn(async move {
-        let result = start_retranscription(
+        let result = start_retranscription_with_guard(
             app,
             meeting_id_clone,
             meeting_folder_path,
             language,
             model,
             provider,
+            force,
+            guard,
         )
         .await;
 
@@ -884,6 +1050,51 @@ pub async fn start_retranscription_command<R: Runtime>(
     Ok(RetranscriptionStarted {
         meeting_id,
         message: "Retranscription started".to_string(),
+    })
+}
+
+/// Result of switching a meeting to a saved transcript version
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchTranscriptVersionResult {
+    pub version: TranscriptVersionInfo,
+    pub segments_count: usize,
+    /// Set when the switch succeeded but transcripts.json could not be updated
+    pub warning: Option<String>,
+    pub warning_details: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_transcript_versions_command(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<Vec<TranscriptVersionInfo>, String> {
+    TranscriptVersionsRepository::list_versions(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to load saved transcripts: {}", e))
+}
+
+#[tauri::command]
+pub async fn switch_transcript_version_command(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    version_id: String,
+) -> Result<SwitchTranscriptVersionResult, String> {
+    // Holding the retranscription guard keeps a retranscription from starting mid-switch
+    let _guard = RetranscriptionGuard::acquire()
+        .map_err(|_| "A retranscription is in progress. Wait for it to finish before switching transcripts.".to_string())?;
+    let pool = state.db_manager.pool();
+    let (version, segments) = TranscriptVersionsRepository::activate_version(pool, &meeting_id, &version_id)
+        .await
+        .map_err(activation_error)?;
+    let segments_count = segments.len();
+    let warning = refresh_meeting_transcripts_json(pool, &meeting_id, None, segments).await;
+
+    info!("Switched meeting {} to transcript version {}", meeting_id, version.id);
+    Ok(SwitchTranscriptVersionResult {
+        version,
+        segments_count,
+        warning: warning.as_ref().map(|(w, _)| w.clone()),
+        warning_details: warning.map(|(_, d)| d),
     })
 }
 
@@ -911,9 +1122,55 @@ mod tests {
         for provider in ["openai", "openrouter"] {
             assert!(is_cloud_provider(Some(provider)), "{provider}");
         }
-        for provider in [None, Some("whisper"), Some("localWhisper"), Some("parakeet"), Some("tinyasr")] {
+        for provider in [Some("OpenAI"), Some(" OpenRouter ")] {
+            assert!(is_cloud_provider(provider), "{provider:?}");
+        }
+        for provider in [None, Some("whisper"), Some("localWhisper"), Some("parakeet"), Some("Parakeet"), Some("tinyasr")] {
             assert!(!is_cloud_provider(provider), "{provider:?}");
         }
+    }
+
+    /// The saved-transcript key names the engine that actually runs
+    #[test]
+    fn engine_provider_matches_the_engine_dispatch() {
+        for (input, expected) in [
+            (None, "whisper"),
+            (Some("localWhisper"), "whisper"),
+            (Some("whisper"), "whisper"),
+            (Some("unknown"), "whisper"),
+            (Some("Parakeet"), "parakeet"),
+            (Some(" TinyASR "), "tinyasr"),
+            (Some("OpenAI"), "openai"),
+            (Some("LocalWhisper"), "whisper"),
+            (Some("parakeet"), "parakeet"),
+            (Some("tinyasr"), "tinyasr"),
+            (Some("openai"), "openai"),
+            (Some("openrouter"), "openrouter"),
+        ] {
+            assert_eq!(engine_provider(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn saved_version_errors_are_user_facing() {
+        assert_eq!(activation_error(sqlx::Error::RowNotFound), "The saved transcript was not found");
+        assert_eq!(activation_error(sqlx::Error::Protocol("The saved transcript is empty".into())), "The saved transcript is empty");
+    }
+
+    #[test]
+    fn transcripts_json_refresh_skips_missing_folders_and_reports_write_failures() {
+        let segments = create_transcript_segments(&[("hi".to_string(), 0.0, 1000.0)]);
+        assert!(refresh_transcripts_json(Path::new("/nonexistent/path/12345"), &segments).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(refresh_transcripts_json(dir.path(), &segments).is_none());
+        assert!(dir.path().join("transcripts.json").exists());
+
+        // A directory where the temp file goes makes the write fail
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join(".transcripts.json.tmp")).unwrap();
+        let (_, details) = refresh_transcripts_json(blocked.path(), &segments).expect("write failure is reported");
+        assert!(details.contains("transcripts.json"));
     }
 
     #[test]
@@ -992,13 +1249,22 @@ mod tests {
         assert!(segments[1].id.starts_with("transcript-"));
     }
 
+    /// The only test touching the in-progress flag, so parallel tests cannot race on it
+    #[test]
+    fn guard_rejects_a_second_job_until_released() {
+        let guard = RetranscriptionGuard::acquire().expect("free at first");
+        assert!(is_retranscription_in_progress());
+        // A second start or a transcript switch is refused while the guard is held
+        assert_eq!(RetranscriptionGuard::acquire().err().as_deref(), Some("Retranscription already in progress"));
+        drop(guard);
+        assert!(!is_retranscription_in_progress());
+        drop(RetranscriptionGuard::acquire().expect("free again after release"));
+    }
+
     #[test]
     fn test_cancellation_flag() {
         // Reset flag to known state
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-        RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
-
-        assert!(!is_retranscription_in_progress());
 
         // Test cancellation
         cancel_retranscription();
