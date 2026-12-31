@@ -71,7 +71,8 @@ export function useTinyAsrPackLanguages(packName?: string): string[] | undefined
   useEffect(() => {
     if (!packName) return;
     let active = true;
-    TinyAsrAPI.getAvailableModels()
+    TinyAsrAPI.init()
+      .then(() => TinyAsrAPI.getAvailableModels())
       .then((models) => {
         if (active) setReported(Object.fromEntries(models.map((m) => [m.name, m.languages])));
       })

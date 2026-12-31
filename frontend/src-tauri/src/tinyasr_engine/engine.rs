@@ -247,7 +247,6 @@ impl TinyAsrEngine {
         if loaded.as_ref().is_some_and(|(p, _)| p.name == name) {
             loaded.take();
         }
-        drop(loaded);
         // Shared assets stay: other packs use them
         match tokio::fs::remove_file(self.models_dir.join(pack.file_name())).await {
             Ok(()) => {}

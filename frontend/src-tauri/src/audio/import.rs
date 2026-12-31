@@ -551,8 +551,10 @@ async fn run_import<R: Runtime>(
         if use_cloud && total_segments > 0 {
             Some(get_or_init_cloud_provider(&app, engine, requested_model).await?)
         } else if use_tinyasr && total_segments > 0 {
-            let tinyasr = crate::tinyasr_engine::commands::load_provider(&app, requested_model, language.as_deref());
-            Some(Arc::new(tinyasr.await.map_err(|e| anyhow!(e))?))
+            let tinyasr = crate::tinyasr_engine::commands::load_provider(&app, requested_model, language.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?;
+            Some(Arc::new(tinyasr))
         } else {
             None
         };
