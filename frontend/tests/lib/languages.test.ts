@@ -33,14 +33,11 @@ describe('transcription languages per provider', () => {
 });
 
 describe('TinyASR pack languages and model fallback', () => {
-  test('packs whose languages differ from their name use the real header languages', async () => {
-    const { tinyAsrPackLanguages } = await import('../../src/lib/tinyasr');
-    expect(tinyAsrPackLanguages('uz')).toEqual(['en', 'uz']);
-    expect(tinyAsrPackLanguages('nl-sv-no-da-is-af')).toEqual(['nl', 'sv', 'no', 'nb', 'nn', 'da', 'is', 'af']);
-    expect(tinyAsrPackLanguages('en-es-it-pt')).toEqual(['en', 'es', 'it', 'pt']);
+  test('Norwegian written forms from the Rust catalog stay selectable', () => {
+    const nordic = ['nl', 'sv', 'no', 'nb', 'nn', 'da', 'is', 'af'];
     // Bokmål stays selectable even though the static list has no 'nb' entry
-    expect(codes('tinyasr', tinyAsrPackLanguages('nl-sv-no-da-is-af'))).toContain('nb');
-    expect(effectiveLanguageFor('nn', 'tinyasr', tinyAsrPackLanguages('nl-sv-no-da-is-af'))).toBe('nn');
+    expect(codes('tinyasr', nordic)).toContain('nb');
+    expect(effectiveLanguageFor('nn', 'tinyasr', nordic)).toBe('nn');
   });
 
   test('a missing local model never falls back to a cloud provider', async () => {

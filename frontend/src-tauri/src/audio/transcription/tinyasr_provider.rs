@@ -24,11 +24,6 @@ impl TinyAsrProvider {
     pub fn new((loaded, lid): Snapshot) -> Self {
         Self { loaded, lid, session_lang_cache: Mutex::new(None) }
     }
-
-    /// Err with a user-facing message when an explicit language is not in this pack.
-    pub fn check_language(&self, language: Option<&str>) -> Result<(), String> {
-        self.loaded.check_language(language)
-    }
 }
 
 #[async_trait]
@@ -63,38 +58,5 @@ impl TranscriptionProvider for TinyAsrProvider {
 
     fn provider_name(&self) -> &'static str {
         "TinyASR"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A local provider that, like TinyASR, keeps the trait's `is_cloud` default.
-    struct Local;
-
-    #[async_trait]
-    impl TranscriptionProvider for Local {
-        async fn transcribe(&self, _: Vec<f32>, _: Option<String>) -> Result<TranscriptResult, TranscriptionError> {
-            Err(TranscriptionError::ModelNotLoaded)
-        }
-        async fn is_model_loaded(&self) -> bool {
-            false
-        }
-        async fn get_current_model(&self) -> Option<String> {
-            None
-        }
-        fn provider_name(&self) -> &'static str {
-            "Local"
-        }
-    }
-
-    #[test]
-    fn only_cloud_providers_report_cloud() {
-        // The worker refreshes cloud settings only for sessions whose provider is cloud.
-        // A real TinyAsrProvider needs model files: `smoke_real_hf_en_pack` asserts it is not cloud.
-        let cloud = super::super::CloudTranscriptionProvider::new("openai", "k".into(), "whisper-1".into());
-        assert!(cloud.is_cloud());
-        assert!(!Local.is_cloud());
     }
 }

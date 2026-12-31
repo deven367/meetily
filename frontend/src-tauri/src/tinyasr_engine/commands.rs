@@ -1,11 +1,12 @@
 use super::engine::{is_download_cancelled, Snapshot};
 use super::{catalog, TinyAsrEngine, TinyAsrModelInfo, TinyAsrModelStatus};
+use crate::audio::transcription::TinyAsrProvider;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::OnceLock;
 use tauri::{command, AppHandle, Emitter, Manager, Runtime};
 
-pub static TINYASR_ENGINE: Mutex<Option<Arc<TinyAsrEngine>>> = Mutex::new(None);
-static MODELS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static TINYASR_ENGINE: OnceLock<TinyAsrEngine> = OnceLock::new();
+static MODELS_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const NO_PACKS: &str = "No TinyASR language packs are downloaded. Download one in Settings → Transcription.";
 
@@ -15,33 +16,28 @@ pub fn set_tinyasr_models_directory<R: Runtime>(app: &AppHandle<R>) {
         Ok(dir) => {
             let dir = dir.join("models").join("tinyasr");
             log::info!("TinyASR models directory set to: {}", dir.display());
-            *MODELS_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+            let _ = MODELS_DIR.set(dir);
         }
         Err(e) => log::error!("Failed to resolve app data dir for TinyASR models: {}", e),
     }
 }
 
 /// The engine, if initialized.
-pub fn get_engine() -> Option<Arc<TinyAsrEngine>> {
-    TINYASR_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub fn get_engine() -> Option<&'static TinyAsrEngine> {
+    TINYASR_ENGINE.get()
 }
 
-fn init_engine() -> Result<Arc<TinyAsrEngine>, String> {
-    let mut guard = TINYASR_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(engine) = guard.as_ref() {
-        return Ok(engine.clone());
+fn init_engine() -> Result<&'static TinyAsrEngine, String> {
+    if let Some(engine) = TINYASR_ENGINE.get() {
+        return Ok(engine);
     }
-    let dir = MODELS_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .ok_or("TinyASR models directory not initialized")?;
-    let engine = Arc::new(TinyAsrEngine::new(dir).map_err(|e| format!("Failed to initialize TinyASR engine: {}", e))?);
-    *guard = Some(engine.clone());
-    Ok(engine)
+    let dir = MODELS_DIR.get().ok_or("TinyASR models directory not initialized")?.clone();
+    let engine = TinyAsrEngine::new(dir).map_err(|e| format!("Failed to initialize TinyASR engine: {}", e))?;
+    // A concurrent init may win the race; its engine is equivalent (same directory, nothing loaded)
+    Ok(TINYASR_ENGINE.get_or_init(|| engine))
 }
 
-fn engine() -> Result<Arc<TinyAsrEngine>, String> {
+fn engine() -> Result<&'static TinyAsrEngine, String> {
     get_engine().ok_or_else(|| "TinyASR engine not initialized".to_string())
 }
 
@@ -90,7 +86,7 @@ pub async fn resolve_pack_name<R: Runtime>(app: &AppHandle<R>, pack_name: Option
             Some(pack) => Ok(pack),
             None => {
                 let engine = init_engine()?;
-                select_pack(None, &available_packs(&engine))
+                select_pack(None, &available_packs(engine))
             }
         },
     }
@@ -104,11 +100,23 @@ pub async fn ensure_model_loaded<R: Runtime>(app: &AppHandle<R>, pack_name: Opti
         Some(pack) => Some(pack.to_string()),
         None => configured_pack(app).await,
     };
-    let target = select_pack(configured.as_deref(), &available_packs(&engine))?;
+    let target = select_pack(configured.as_deref(), &available_packs(engine))?;
     engine
         .load_model(&target)
         .await
         .map_err(|e| format!("Failed to load TinyASR pack '{}': {}", target, e))
+}
+
+/// A session provider for the pack `ensure_model_loaded` resolves, rejecting an explicit
+/// `language` the pack does not support.
+pub async fn load_provider<R: Runtime>(
+    app: &AppHandle<R>,
+    pack_name: Option<&str>,
+    language: Option<&str>,
+) -> Result<TinyAsrProvider, String> {
+    let snapshot = ensure_model_loaded(app, pack_name).await?;
+    snapshot.0.check_language(language)?;
+    Ok(TinyAsrProvider::new(snapshot))
 }
 
 #[command]
@@ -122,33 +130,8 @@ pub async fn tinyasr_get_available_models() -> Result<Vec<TinyAsrModelInfo>, Str
 }
 
 #[command]
-pub async fn tinyasr_load_model(model_name: String) -> Result<(), String> {
-    engine()?
-        .load_model(&model_name)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("Failed to load TinyASR pack '{}': {}", model_name, e))
-}
-
-#[command]
-pub async fn tinyasr_get_current_model() -> Result<Option<String>, String> {
-    Ok(engine()?.get_current_model().await)
-}
-
-#[command]
-pub async fn tinyasr_is_model_loaded() -> Result<bool, String> {
-    Ok(engine()?.is_model_loaded().await)
-}
-
-#[command]
 pub async fn tinyasr_has_available_models() -> Result<bool, String> {
-    Ok(get_engine().is_some_and(|e| !available_packs(&e).is_empty()))
-}
-
-#[command]
-pub async fn tinyasr_validate_model_ready<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
-    let (pack, _) = ensure_model_loaded(&app, None).await?;
-    Ok(pack.name.clone())
+    Ok(get_engine().is_some_and(|e| !available_packs(e).is_empty()))
 }
 
 #[command]
@@ -203,11 +186,6 @@ pub async fn tinyasr_delete_model(model_name: String) -> Result<(), String> {
         .delete_model(&model_name)
         .await
         .map_err(|e| format!("Failed to delete TinyASR pack: {}", e))
-}
-
-#[command]
-pub async fn tinyasr_get_models_directory() -> Result<String, String> {
-    Ok(engine()?.models_dir().to_string_lossy().to_string())
 }
 
 #[command]

@@ -16,7 +16,6 @@ export interface TinyAsrModelInfo {
   languages: string[];
   popular: boolean;
   status: TinyAsrModelStatus;
-  description: string;
 }
 
 export interface TinyAsrDownloadProgressEvent {
@@ -48,26 +47,6 @@ export class TinyAsrAPI {
     return invoke('tinyasr_get_available_models');
   }
 
-  static loadModel(modelName: string): Promise<void> {
-    return invoke('tinyasr_load_model', { modelName });
-  }
-
-  static getCurrentModel(): Promise<string | null> {
-    return invoke('tinyasr_get_current_model');
-  }
-
-  static isModelLoaded(): Promise<boolean> {
-    return invoke('tinyasr_is_model_loaded');
-  }
-
-  static hasAvailableModels(): Promise<boolean> {
-    return invoke('tinyasr_has_available_models');
-  }
-
-  static validateModelReady(): Promise<string> {
-    return invoke('tinyasr_validate_model_ready');
-  }
-
   static downloadModel(modelName: string): Promise<void> {
     return invoke('tinyasr_download_model', { modelName });
   }
@@ -81,27 +60,12 @@ export class TinyAsrAPI {
     return invoke('tinyasr_delete_model', { modelName });
   }
 
-  static getModelsDirectory(): Promise<string> {
-    return invoke('tinyasr_get_models_directory');
-  }
-
   static openModelsFolder(): Promise<void> {
     return invoke('tinyasr_open_models_folder');
   }
 }
 
-// Packs whose languages differ from their name (mirrors `catalog::PACKS` in Rust)
-const PACK_LANGUAGE_OVERRIDES: Record<string, string[]> = {
-  uz: ['en', 'uz'],
-  'nl-sv-no-da-is-af': ['nl', 'sv', 'no', 'nb', 'nn', 'da', 'is', 'af'],
-};
-
-/** Offline fallback for a pack's languages; prefer `TinyAsrModelInfo.languages` from Rust. */
-export function tinyAsrPackLanguages(packName: string): string[] {
-  return PACK_LANGUAGE_OVERRIDES[packName] ?? packName.split('-').filter(Boolean);
-}
-
-/** A pack's languages as Rust reports them, with `tinyAsrPackLanguages` until (or unless) that loads. */
+/** A pack's languages as Rust reports them; undefined until they load (all languages stay offered). */
 export function useTinyAsrPackLanguages(packName?: string): string[] | undefined {
   const [reported, setReported] = useState<Record<string, string[]>>({});
   useEffect(() => {
@@ -116,5 +80,5 @@ export function useTinyAsrPackLanguages(packName?: string): string[] | undefined
       active = false;
     };
   }, [packName]);
-  return packName ? (reported[packName] ?? tinyAsrPackLanguages(packName)) : undefined;
+  return packName ? reported[packName] : undefined;
 }

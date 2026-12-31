@@ -390,12 +390,8 @@ async fn run_retranscription<R: Runtime>(
         if use_cloud {
             Some(get_or_init_cloud_provider(&app, version_provider, Some(&resolved_model)).await?)
         } else if use_tinyasr {
-            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(&app, Some(&resolved_model))
-                .await
-                .map_err(|e| anyhow!(e))?;
-            let tinyasr = crate::audio::transcription::TinyAsrProvider::new(snapshot);
-            tinyasr.check_language(language.as_deref()).map_err(|e| anyhow!(e))?;
-            Some(Arc::new(tinyasr))
+            let tinyasr = crate::tinyasr_engine::commands::load_provider(&app, Some(&resolved_model), language.as_deref());
+            Some(Arc::new(tinyasr.await.map_err(|e| anyhow!(e))?))
         } else {
             None
         };

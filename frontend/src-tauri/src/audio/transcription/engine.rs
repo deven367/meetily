@@ -4,7 +4,6 @@
 
 use super::cloud_provider::CloudTranscriptionProvider;
 use super::provider::TranscriptionProvider;
-use super::tinyasr_provider::TinyAsrProvider;
 use log::{info, warn};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
@@ -312,8 +311,8 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
             info!("Initializing TinyASR transcription engine");
             // The configured pack exactly; the provider keeps its own snapshot of it, and
             // its detected-language cache starts empty for this session
-            let snapshot = crate::tinyasr_engine::commands::ensure_model_loaded(app, Some(&config.model)).await?;
-            Ok(TranscriptionEngine::Provider(Arc::new(TinyAsrProvider::new(snapshot))))
+            let provider = crate::tinyasr_engine::commands::load_provider(app, Some(&config.model), None).await?;
+            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
         "openai" | "openrouter" => {
             let provider_label = if config.provider == "openrouter" {

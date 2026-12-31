@@ -15,18 +15,11 @@ import {
 interface TinyAsrModelManagerProps {
   selectedModel?: string;
   onModelSelect?: (modelName: string) => void;
-  className?: string;
-  autoSave?: boolean;
 }
 
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function TinyAsrModelManager({
-  selectedModel,
-  onModelSelect,
-  className = '',
-  autoSave = false,
-}: TinyAsrModelManagerProps) {
+export function TinyAsrModelManager({ selectedModel, onModelSelect }: TinyAsrModelManagerProps) {
   const [models, setModels] = useState<TinyAsrModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -36,17 +29,15 @@ export function TinyAsrModelManager({
 
   // Download events outlive renders; read the latest props and state through refs
   const onModelSelectRef = useRef(onModelSelect);
-  const autoSaveRef = useRef(autoSave);
   const selectedModelRef = useRef(selectedModel);
   const modelsRef = useRef(models);
   // The latest pack the user chose to download; selected when it finishes unless they picked another meanwhile
   const pendingSelectRef = useRef<string | null>(null);
   useEffect(() => {
     onModelSelectRef.current = onModelSelect;
-    autoSaveRef.current = autoSave;
     selectedModelRef.current = selectedModel;
     modelsRef.current = models;
-  }, [onModelSelect, autoSave, selectedModel, models]);
+  }, [onModelSelect, selectedModel, models]);
 
   const setStatus = (modelName: string, status: TinyAsrModelStatus) =>
     setModels(prev => prev.map(m => (m.name === modelName ? { ...m, status } : m)));
@@ -59,16 +50,14 @@ export function TinyAsrModelManager({
   const nameOf = (modelName: string, list: TinyAsrModelInfo[] = models) =>
     list.find(m => m.name === modelName)?.display_name ?? modelName;
 
-  /** Saves (when autoSave) and then applies a selection; false, with an error toast, if saving failed. */
+  /** Saves and then applies a selection; false, with an error toast, if saving failed. */
   const applySelection = async (modelName: string): Promise<boolean> => {
-    if (autoSaveRef.current) {
-      try {
-        await invoke('api_save_transcript_config', { provider: 'tinyasr', model: modelName, apiKey: null });
-      } catch (err) {
-        console.error('Failed to save TinyASR pack selection:', err);
-        toast.error(`Couldn't select ${modelName}`, { description: errorMessage(err), duration: 6000 });
-        return false;
-      }
+    try {
+      await invoke('api_save_transcript_config', { provider: 'tinyasr', model: modelName, apiKey: null });
+    } catch (err) {
+      console.error('Failed to save TinyASR pack selection:', err);
+      toast.error(`Couldn't select ${modelName}`, { description: errorMessage(err), duration: 6000 });
+      return false;
     }
     onModelSelectRef.current?.(modelName);
     return true;
@@ -180,7 +169,7 @@ export function TinyAsrModelManager({
 
   if (loading) {
     return (
-      <div className={`animate-pulse space-y-2 ${className}`}>
+      <div className="animate-pulse space-y-2">
         <div className="h-14 bg-gray-100 rounded-lg" />
         <div className="h-14 bg-gray-100 rounded-lg" />
       </div>
@@ -189,7 +178,7 @@ export function TinyAsrModelManager({
 
   if (error) {
     return (
-      <div className={`bg-red-50 border border-red-200 rounded-lg p-4 ${className}`}>
+      <div className="bg-red-50 border border-red-200 rounded-lg p-4">
         <p className="text-sm text-red-800">Failed to load TinyASR language packs</p>
         <p className="text-xs text-red-600 mt-1">{error}</p>
       </div>
@@ -220,7 +209,7 @@ export function TinyAsrModelManager({
   );
 
   return (
-    <div className={`space-y-3 ${className}`}>
+    <div className="space-y-3">
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
