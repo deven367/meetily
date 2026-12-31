@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
-import { ChevronDown, ChevronRight, FolderOpen, Search, Trash2 } from 'lucide-react';
+import { FolderOpen, Search, Trash2 } from 'lucide-react';
 import {
   TinyAsrAPI,
   TinyAsrDownloadProgressEvent,
@@ -25,7 +25,6 @@ export function TinyAsrModelManager({ selectedModel, onModelSelect }: TinyAsrMod
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
-  const [showAll, setShowAll] = useState(false);
 
   // Download events outlive renders; read the latest props and state through refs
   const onModelSelectRef = useRef(onModelSelect);
@@ -186,27 +185,14 @@ export function TinyAsrModelManager({ selectedModel, onModelSelect }: TinyAsrMod
   }
 
   const q = query.trim().toLowerCase();
-  const matches = (m: TinyAsrModelInfo) =>
-    !q ||
-    m.name.toLowerCase().includes(q) ||
-    m.display_name.toLowerCase().includes(q) ||
-    m.languages.some(lang => lang.toLowerCase().startsWith(q));
-  const popular = models.filter(m => m.popular && matches(m));
-  const others = models.filter(m => !m.popular && matches(m));
-  const othersOpen = showAll || q !== '';
-
-  const card = (model: TinyAsrModelInfo) => (
-    <PackCard
-      key={model.name}
-      model={model}
-      isSelected={selectedModel === model.name}
-      isCancelling={cancelling.has(model.name)}
-      onSelect={() => selectModel(model.name)}
-      onDownload={() => downloadModel(model.name)}
-      onCancel={() => cancelDownload(model.name)}
-      onDelete={() => deleteModel(model.name)}
-    />
+  const visible = models.filter(
+    m =>
+      !q ||
+      m.name.toLowerCase().includes(q) ||
+      m.display_name.toLowerCase().includes(q) ||
+      m.languages.some(lang => lang.toLowerCase().startsWith(q))
   );
+  const button = 'px-3 py-1 rounded-md text-xs font-medium text-white transition-colors';
 
   return (
     <div className="space-y-3">
@@ -232,152 +218,114 @@ export function TinyAsrModelManager({ selectedModel, onModelSelect }: TinyAsrMod
         </button>
       </div>
 
-      {popular.length > 0 && (
+      {visible.length > 0 ? (
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-500">Popular packs</h4>
-          {popular.map(card)}
-        </div>
-      )}
+          {visible.map(model => {
+            const statusType = getModelStatusType(model.status);
+            const progress = getDownloadProgress(model.status);
+            const isAvailable = statusType === 'available';
+            const isSelected = selectedModel === model.name;
+            const isCancelling = cancelling.has(model.name);
 
-      {others.length > 0 && (
-        <div className="space-y-2">
-          <button
-            type="button"
-            onClick={() => setShowAll(open => !open)}
-            disabled={q !== ''}
-            aria-expanded={othersOpen}
-            className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-gray-500 hover:text-gray-700 disabled:hover:text-gray-500"
-          >
-            {othersOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            {q ? 'More packs' : `More language packs (${others.length})`}
-          </button>
-          {othersOpen && others.map(card)}
-        </div>
-      )}
+            return (
+              <div
+                key={model.name}
+                onClick={isAvailable ? () => selectModel(model.name) : undefined}
+                className={`group rounded-lg border-2 px-3 py-2 transition-colors ${
+                  isSelected && isAvailable
+                    ? 'border-blue-500 bg-blue-50 cursor-pointer'
+                    : isAvailable
+                      ? 'border-gray-200 bg-white hover:border-gray-300 cursor-pointer'
+                      : 'border-gray-200 bg-gray-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <span className="text-sm font-semibold text-gray-900 truncate">{model.display_name}</span>
+                    <span className="text-xs text-gray-500 shrink-0">{model.size_mb} MB</span>
+                    {isSelected && isAvailable && (
+                      <span className="bg-blue-600 text-white px-1.5 rounded-full text-xs font-medium">✓</span>
+                    )}
+                  </div>
 
-      {popular.length === 0 && others.length === 0 && (
+                  <div className="flex items-center gap-2 shrink-0" onClick={e => e.stopPropagation()}>
+                    {isAvailable && (
+                      <>
+                        <span className="flex items-center gap-1 text-xs font-medium text-green-600">
+                          <span className="w-2 h-2 bg-green-500 rounded-full" /> Ready
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => deleteModel(model.name)}
+                          className="p-1 text-gray-400 hover:text-red-600 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                          title="Delete pack to free up space"
+                          aria-label={`Delete ${model.display_name}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </>
+                    )}
+                    {statusType === 'missing' && (
+                      <button type="button" onClick={() => downloadModel(model.name)} className={`${button} bg-blue-600 hover:bg-blue-700`}>
+                        Download
+                      </button>
+                    )}
+                    {statusType === 'error' && (
+                      <button type="button" onClick={() => downloadModel(model.name)} className={`${button} bg-red-600 hover:bg-red-700`}>
+                        Retry
+                      </button>
+                    )}
+                    {statusType === 'corrupted' && (
+                      <>
+                        <button type="button" onClick={() => deleteModel(model.name)} className={`${button} bg-orange-600 hover:bg-orange-700`}>
+                          Delete
+                        </button>
+                        <button type="button" onClick={() => downloadModel(model.name)} className={`${button} bg-blue-600 hover:bg-blue-700`}>
+                          Re-download
+                        </button>
+                      </>
+                    )}
+                    {progress !== null && (
+                      isCancelling ? (
+                        <span className="text-xs text-gray-500">Cancelling…</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => cancelDownload(model.name)}
+                          className="text-xs text-gray-600 hover:text-red-600 px-2 py-1 rounded hover:bg-red-50"
+                        >
+                          Cancel
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {statusType === 'error' && typeof model.status === 'object' && 'Error' in model.status && (
+                  <p className="text-xs text-red-600 mt-1 truncate" title={model.status.Error}>{model.status.Error}</p>
+                )}
+
+                {progress !== null && (
+                  <div className="mt-2">
+                    <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                      <div className="h-full bg-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">
+                      {Math.round(progress)}% of {model.size_mb} MB
+                    </p>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
         <p className="text-sm text-gray-500 text-center py-4">No language pack matches “{query}”.</p>
       )}
 
       <p className="text-[11px] text-gray-400 text-center pt-1">
         Model weights by TelegramMessenger/TinyASR (Apache-2.0, trained on YODAS CC BY 3.0).
       </p>
-    </div>
-  );
-}
-
-interface PackCardProps {
-  model: TinyAsrModelInfo;
-  isSelected: boolean;
-  isCancelling: boolean;
-  onSelect: () => void;
-  onDownload: () => void;
-  onCancel: () => void;
-  onDelete: () => void;
-}
-
-function PackCard({ model, isSelected, isCancelling, onSelect, onDownload, onCancel, onDelete }: PackCardProps) {
-  const statusType = getModelStatusType(model.status);
-  const progress = getDownloadProgress(model.status);
-  const isAvailable = statusType === 'available';
-  const button = 'px-3 py-1 rounded-md text-xs font-medium text-white transition-colors';
-
-  return (
-    <div
-      onClick={isAvailable ? onSelect : undefined}
-      className={`group rounded-lg border-2 px-3 py-2 transition-colors ${
-        isSelected && isAvailable
-          ? 'border-blue-500 bg-blue-50 cursor-pointer'
-          : isAvailable
-            ? 'border-gray-200 bg-white hover:border-gray-300 cursor-pointer'
-            : 'border-gray-200 bg-gray-50'
-      }`}
-    >
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold text-gray-900 truncate">{model.display_name}</span>
-            <span className="text-xs text-gray-500 shrink-0">{model.size_mb} MB</span>
-            {isSelected && isAvailable && (
-              <span className="bg-blue-600 text-white px-1.5 rounded-full text-xs font-medium">✓</span>
-            )}
-          </div>
-          <div className="flex flex-wrap gap-1 mt-1">
-            {model.languages.map(lang => (
-              <span key={lang} className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 text-[10px] font-medium uppercase">
-                {lang}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0" onClick={e => e.stopPropagation()}>
-          {isAvailable && (
-            <>
-              <span className="flex items-center gap-1 text-xs font-medium text-green-600">
-                <span className="w-2 h-2 bg-green-500 rounded-full" /> Ready
-              </span>
-              <button
-                type="button"
-                onClick={onDelete}
-                className="p-1 text-gray-400 hover:text-red-600 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
-                title="Delete pack to free up space"
-                aria-label={`Delete ${model.display_name}`}
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
-            </>
-          )}
-          {statusType === 'missing' && (
-            <button type="button" onClick={onDownload} className={`${button} bg-blue-600 hover:bg-blue-700`}>
-              Download
-            </button>
-          )}
-          {statusType === 'error' && (
-            <button type="button" onClick={onDownload} className={`${button} bg-red-600 hover:bg-red-700`}>
-              Retry
-            </button>
-          )}
-          {statusType === 'corrupted' && (
-            <>
-              <button type="button" onClick={onDelete} className={`${button} bg-orange-600 hover:bg-orange-700`}>
-                Delete
-              </button>
-              <button type="button" onClick={onDownload} className={`${button} bg-blue-600 hover:bg-blue-700`}>
-                Re-download
-              </button>
-            </>
-          )}
-          {progress !== null && (
-            isCancelling ? (
-              <span className="text-xs text-gray-500">Cancelling…</span>
-            ) : (
-              <button
-                type="button"
-                onClick={onCancel}
-                className="text-xs text-gray-600 hover:text-red-600 px-2 py-1 rounded hover:bg-red-50"
-              >
-                Cancel
-              </button>
-            )
-          )}
-        </div>
-      </div>
-
-      {statusType === 'error' && typeof model.status === 'object' && 'Error' in model.status && (
-        <p className="text-xs text-red-600 mt-1 truncate" title={model.status.Error}>{model.status.Error}</p>
-      )}
-
-      {progress !== null && (
-        <div className="mt-2">
-          <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
-            <div className="h-full bg-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
-          </div>
-          <p className="text-xs text-gray-500 mt-1">
-            {Math.round(progress)}% of {model.size_mb} MB
-          </p>
-        </div>
-      )}
     </div>
   );
 }
