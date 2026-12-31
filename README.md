@@ -52,6 +52,7 @@ Local transcription (Whisper / Parakeet) stays the default. To use a cloud model
 - Opus-in-Ogg files (for example WhatsApp voice notes) can be imported.
 - Large files are decoded as a stream: peak memory for a 15-minute 48 kHz stereo WAV fell from 893 MB to 269 MB ([#1010](https://github.com/Zackriya-Solutions/meetily/issues/1010)).
 - Retranscription keeps the existing transcript when the new pass produces no text ([#778](https://github.com/Zackriya-Solutions/meetily/issues/778)).
+- Retranscriptions are saved per model and language, preserving the original and every previous transcript so switching between them is instant and free; **Retranscribe Fresh** is still available when you want to re-run the same model.
 - A cloud import or retranscription leaves the loaded local Whisper model in memory.
 - An import that finds no speech, or speech that could not be transcribed, shows a warning instead of "0 segments created" ([#774](https://github.com/Zackriya-Solutions/meetily/issues/774)); a transcript file that could not be written to the meeting folder is reported ([#777](https://github.com/Zackriya-Solutions/meetily/issues/777)).
 
