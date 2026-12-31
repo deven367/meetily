@@ -28,7 +28,9 @@ static RETRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
 struct RetranscriptionGuard;
 
 impl RetranscriptionGuard {
-    /// Create guard and set flag atomically
+    /// Create guard, mark a job in progress atomically, and clear any stale cancellation
+    /// before returning so an immediate cancel after `start_retranscription_command` returns
+    /// is never erased by the spawned task.
     fn acquire() -> Result<Self, String> {
         if RETRANSCRIPTION_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -36,6 +38,7 @@ impl RetranscriptionGuard {
         {
             return Err("Retranscription already in progress".to_string());
         }
+        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
         Ok(RetranscriptionGuard)
     }
 }
@@ -138,9 +141,6 @@ async fn start_retranscription_with_guard<R: Runtime>(
     force: Option<bool>,
     _guard: RetranscriptionGuard,
 ) -> Result<RetranscriptionResult> {
-    // Reset cancellation flag
-    RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-
     let mut engine_invoked = false;
     let result = run_retranscription(
         app.clone(),
@@ -1249,20 +1249,32 @@ mod tests {
         assert!(segments[1].id.starts_with("transcript-"));
     }
 
-    /// The only test touching the in-progress flag, so parallel tests cannot race on it
+    static TEST_FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn guard_rejects_a_second_job_until_released() {
+    fn guard_rejects_a_second_job_and_resets_stale_cancellation_on_acquire() {
+        let _lock = TEST_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
+
         let guard = RetranscriptionGuard::acquire().expect("free at first");
         assert!(is_retranscription_in_progress());
+        assert!(!RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst), "stale cancel cleared on acquire");
+
+        // A cancel issued right after acquire must remain set until the job finishes
+        cancel_retranscription();
+        assert!(RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst));
+
         // A second start or a transcript switch is refused while the guard is held
         assert_eq!(RetranscriptionGuard::acquire().err().as_deref(), Some("Retranscription already in progress"));
         drop(guard);
         assert!(!is_retranscription_in_progress());
         drop(RetranscriptionGuard::acquire().expect("free again after release"));
+        assert!(!RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst));
     }
 
     #[test]
     fn test_cancellation_flag() {
+        let _lock = TEST_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Reset flag to known state
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
