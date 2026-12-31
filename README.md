@@ -2,7 +2,7 @@
 
 [![Build and Test - macOS](https://github.com/deven367/meetily/actions/workflows/build-macos.yml/badge.svg?branch=main&event=push)](https://github.com/deven367/meetily/actions/workflows/build-macos.yml?query=branch%3Amain+event%3Apush)
 
-Personal fork of [Zackriya-Solutions/meetily](https://github.com/Zackriya-Solutions/meetily) (based on `v0.5.1`) that adds opt-in cloud transcription (**OpenAI** and **OpenRouter**) and bug fixes. Issues are disabled here.
+Personal fork of [Zackriya-Solutions/meetily](https://github.com/Zackriya-Solutions/meetily) (based on `v0.5.1`) adding lightweight local **TinyASR** transcription, opt-in cloud transcription (**OpenAI** and **OpenRouter**), **per-model transcript caching**, and reliability fixes. Issues are disabled here.
 
 ## Install (macOS, Apple Silicon)
 
@@ -22,62 +22,38 @@ For official signed installers (Windows, macOS, Linux, without this fork's chang
 
 ## What this fork adds
 
-Everything below is in this fork and not in upstream `v0.5.1`. Numbers link to the upstream issue each item addresses.
+Everything below is in this fork and not in upstream `v0.5.1`. Issue numbers link to the upstream issues addressed.
 
-### Cloud transcription (opt-in)
+### Transcription & caching
 
-Local transcription (Whisper / Parakeet) stays the default. To use a cloud model instead, select **OpenAI** or **OpenRouter** in transcript settings and enter an API key. Audio only leaves your machine when a cloud provider is selected.
+Local transcription (Whisper, Parakeet, or TinyASR) stays the default; audio only leaves your machine when a cloud provider is explicitly selected.
 
-- Works for live recording, audio import, and retranscription of a saved meeting.
-- Model lists load from the provider's API, so new models appear without an app update.
-- A dropped connection or a rejected API key no longer stops or loses the recording: transient failures are retried, the audio keeps recording, and a key fixed in settings is picked up mid-recording. Retranscribe the meeting afterwards to fill in what was missed.
-- Cloud transcription and all summary providers connect through rustls, which fixes TLS failures on macOS ([#932](https://github.com/Zackriya-Solutions/meetily/issues/932)).
+- **Local TinyASR engine:** Lightweight on-device transcription backed by `TelegramMessenger/TinyASR`, with an in-app model manager covering 38 downloadable language packs (~30–40 MB compressed each, plus ~6 MB of shared VAD and language-ID assets). Works across live recording, audio import, and retranscription.
+- **Opt-in cloud transcription (OpenAI & OpenRouter):** Works for live recording, import, and retranscription; loads live model lists from the provider API; retries transient failures and picks up updated API keys mid-recording without dropping audio; prevents non-Latin script drift and sentinel language bugs (`auto` / `auto-translate`); and uses `rustls` to fix macOS TLS failures ([#932](https://github.com/Zackriya-Solutions/meetily/issues/932)).
+- **Per-model transcript caching:** Retranscriptions are cached per `(provider, model, language)` in SQLite, preserving the original recording and every prior pass so switching between transcripts in the transcript panel or Retranscribe dialog is instant and free. **Retranscribe Fresh** remains available when you want to re-run the same model.
 
-### Recording
+### Recording & audio pipeline
 
-- Microphone and system audio stay aligned over long recordings instead of drifting apart ([#851](https://github.com/Zackriya-Solutions/meetily/issues/851)).
-- Pausing mid-sentence transcribes the open speech segment right away instead of holding it until resume ([#835](https://github.com/Zackriya-Solutions/meetily/issues/835)).
-- Speech that never pauses still gets a live transcript: after 20 seconds the open segment is cut at a quiet moment and transcribed, instead of waiting for the first pause ([#756](https://github.com/Zackriya-Solutions/meetily/issues/756)).
-- The bars next to the recording timer show the real microphone and system level instead of an animation ([#970](https://github.com/Zackriya-Solutions/meetily/issues/970)).
-- Quitting during a recording, or right after stopping one, saves the audio and the meeting entry first; on a Dock quit or logout the audio is written before transcription finishes ([#871](https://github.com/Zackriya-Solutions/meetily/issues/871)).
-- A recording that cannot be saved says so: an unwritable recordings folder fails the start with an explanation, and a failed audio save shows an error instead of a silent success ([#781](https://github.com/Zackriya-Solutions/meetily/issues/781)).
-- If the end of a recording could not be transcribed, the stop says so and points to retranscription instead of looking clean ([#775](https://github.com/Zackriya-Solutions/meetily/issues/775)).
-- A new recording cannot start while the previous one is still being saved, which used to save the first meeting with the wrong transcript.
-- Stop always saves the meeting, even with an empty transcript; a failed stop no longer leaves the app stuck in a recording state, and Stop cannot hang on a stalled device scan ([#885](https://github.com/Zackriya-Solutions/meetily/issues/885)).
-- The custom recordings folder is honoured by every way of starting a recording.
-- Helper processes (`open`, `osascript`, `ffmpeg`) are reaped instead of piling up as zombies ([#891](https://github.com/Zackriya-Solutions/meetily/issues/891)).
+- **Sync & live segmentation:** Microphone and system audio stay aligned over long recordings ([#851](https://github.com/Zackriya-Solutions/meetily/issues/851)), pausing mid-sentence flushes the open speech segment immediately ([#835](https://github.com/Zackriya-Solutions/meetily/issues/835)), continuous speech cuts at quiet moments after 20 seconds instead of waiting for a pause ([#756](https://github.com/Zackriya-Solutions/meetily/issues/756)), and timer bars reflect live mic and system levels instead of an animation ([#970](https://github.com/Zackriya-Solutions/meetily/issues/970)).
+- **Safe saving & shutdown:** Quitting during or right after a recording persists audio and meeting metadata first, including on Dock quit or logout ([#871](https://github.com/Zackriya-Solutions/meetily/issues/871)); Stop always saves even empty transcripts, avoids getting stuck or hanging on device scans ([#885](https://github.com/Zackriya-Solutions/meetily/issues/885)), and blocks starting a new recording while the previous one is still saving.
+- **Error reporting & process hygiene:** Unwritable folders fail on start and failed audio saves surface errors ([#781](https://github.com/Zackriya-Solutions/meetily/issues/781)); incomplete end-of-recording transcription warns and points to retranscription ([#775](https://github.com/Zackriya-Solutions/meetily/issues/775)); custom recordings folders are honoured across all start paths; and helper processes (`open`, `osascript`, `ffmpeg`) are reaped cleanly ([#891](https://github.com/Zackriya-Solutions/meetily/issues/891)).
 
-### Import and retranscription
+### Import & retranscription
 
-- Opus-in-Ogg files (for example WhatsApp voice notes) can be imported.
-- Large files are decoded as a stream: peak memory for a 15-minute 48 kHz stereo WAV fell from 893 MB to 269 MB ([#1010](https://github.com/Zackriya-Solutions/meetily/issues/1010)).
-- Retranscription keeps the existing transcript when the new pass produces no text ([#778](https://github.com/Zackriya-Solutions/meetily/issues/778)).
-- Retranscriptions are saved per model and language, preserving the original and every previous transcript so switching between them is instant and free; **Retranscribe Fresh** is still available when you want to re-run the same model.
-- A cloud import or retranscription leaves the loaded local Whisper model in memory.
-- An import that finds no speech, or speech that could not be transcribed, shows a warning instead of "0 segments created" ([#774](https://github.com/Zackriya-Solutions/meetily/issues/774)); a transcript file that could not be written to the meeting folder is reported ([#777](https://github.com/Zackriya-Solutions/meetily/issues/777)).
+- **Formats & memory:** Imports Opus-in-Ogg files (such as WhatsApp voice notes) and decodes large files as a stream, cutting peak memory for a 15-minute 48 kHz stereo WAV from 893 MB to 269 MB ([#1010](https://github.com/Zackriya-Solutions/meetily/issues/1010)).
+- **Fallbacks & warnings:** Keeps the existing transcript if a retranscription produces no text ([#778](https://github.com/Zackriya-Solutions/meetily/issues/778)), leaves loaded local Whisper models in memory during cloud runs, warns on silent or untranscribable imports instead of reporting "0 segments created" ([#774](https://github.com/Zackriya-Solutions/meetily/issues/774)), and reports failed `transcripts.json` writes ([#777](https://github.com/Zackriya-Solutions/meetily/issues/777)).
 
 ### Summaries
 
-- Long transcripts are chunked without gaps; previously the text between two chunks was never sent to the model ([#602](https://github.com/Zackriya-Solutions/meetily/issues/602)).
-- Urdu is available as a summary language, including auto-detection ([#827](https://github.com/Zackriya-Solutions/meetily/issues/827)).
-- The summary request timeout is 15 minutes instead of 5 and can be changed with `MEETILY_SUMMARY_TIMEOUT_SECS` ([#863](https://github.com/Zackriya-Solutions/meetily/issues/863)).
-- A model picked for one meeting applies to that meeting only; it no longer becomes the default for every later meeting ([#981](https://github.com/Zackriya-Solutions/meetily/issues/981)).
-- The last used summary template is remembered ([#422](https://github.com/Zackriya-Solutions/meetily/issues/422)), and the summary prompt includes the meeting's title and date ([#717](https://github.com/Zackriya-Solutions/meetily/issues/717)).
-- Custom OpenAI-compatible endpoints whose models require `max_completion_tokens` (for example Azure gpt-5 and o-series) work ([#364](https://github.com/Zackriya-Solutions/meetily/issues/364)).
+- **Chunking & prompts:** Long transcripts chunk without dropping text between boundaries ([#602](https://github.com/Zackriya-Solutions/meetily/issues/602)), summary prompts include the meeting's title and date ([#717](https://github.com/Zackriya-Solutions/meetily/issues/717)), and the last-used template is remembered ([#422](https://github.com/Zackriya-Solutions/meetily/issues/422)).
+- **Providers & configuration:** Per-meeting model choices stay scoped to that meeting ([#981](https://github.com/Zackriya-Solutions/meetily/issues/981)), custom OpenAI-compatible endpoints requiring `max_completion_tokens` (such as Azure gpt-5 and o-series) work ([#364](https://github.com/Zackriya-Solutions/meetily/issues/364)), timeouts default to 15 minutes (configurable via `MEETILY_SUMMARY_TIMEOUT_SECS`) ([#863](https://github.com/Zackriya-Solutions/meetily/issues/863)), and Urdu summaries are supported with auto-detection ([#827](https://github.com/Zackriya-Solutions/meetily/issues/827)).
 
-### Models and UI
+### UI, models & build
 
-- A Whisper model that is still downloading shows as downloading, not as corrupted ([#735](https://github.com/Zackriya-Solutions/meetily/issues/735)), and download progress no longer shows `NaN%` ([#742](https://github.com/Zackriya-Solutions/meetily/issues/742)).
-- Import, retranscribe, and update dialogs keep their buttons on screen with long file names ([#654](https://github.com/Zackriya-Solutions/meetily/issues/654)).
-- Onboarding can skip the 2.6 GB built-in summary model when you plan to use your own provider ([#899](https://github.com/Zackriya-Solutions/meetily/issues/899)).
-- The transcript can be saved as a `.txt` or `.md` file, not only copied ([#441](https://github.com/Zackriya-Solutions/meetily/issues/441)).
-- Automatic meeting titles use one local-time format ([#807](https://github.com/Zackriya-Solutions/meetily/issues/807)).
-- The macOS menu-bar icon is a monochrome image that follows the light or dark menu bar, instead of the full-colour app icon ([#421](https://github.com/Zackriya-Solutions/meetily/issues/421)).
-
-### Build
-
-- Unsigned Apple Silicon builds from GitHub Actions in about five minutes, with Rust and frontend unit tests on every run.
-- The app declares macOS 14.2 as its minimum version, compiles without warnings, and bundles its font instead of fetching it at build time.
+- **Transcripts & titles:** Save transcripts directly as `.txt` or `.md` files ([#441](https://github.com/Zackriya-Solutions/meetily/issues/441)) with one consistent local-time format for automatic meeting titles ([#807](https://github.com/Zackriya-Solutions/meetily/issues/807)).
+- **Models & onboarding:** In-progress Whisper downloads show cleanly without `NaN%` or false corruption states ([#735](https://github.com/Zackriya-Solutions/meetily/issues/735), [#742](https://github.com/Zackriya-Solutions/meetily/issues/742)), and onboarding can skip the 2.6 GB built-in summary model when using your own provider ([#899](https://github.com/Zackriya-Solutions/meetily/issues/899)).
+- **macOS UI polish:** Long filenames keep dialog buttons on screen ([#654](https://github.com/Zackriya-Solutions/meetily/issues/654)), and the menu-bar icon uses a monochrome macOS template image that adapts to light and dark menu bars ([#421](https://github.com/Zackriya-Solutions/meetily/issues/421)).
+- **Build & CI:** Unsigned Apple Silicon builds finish in GitHub Actions in ~5 minutes with Rust (MSRV 1.80) tests, frontend TypeScript checks, and Bun tests; the app targets macOS 14.2+, compiles warning-free, and bundles its font locally.
 
 ## Links
 
